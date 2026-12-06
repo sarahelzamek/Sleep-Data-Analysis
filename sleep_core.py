@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -46,7 +47,16 @@ class Night:
     psg_path: str | None = None
     hyp_path: str | None = None
     demo: bool = False
+    subject: str | None = None    # e.g. "00" for SC4001
+    night_no: int | None = None   # 1 or 2 in Sleep-EDF cassette
     metrics: dict = field(default_factory=dict)
+
+    @property
+    def short(self) -> str:
+        """Compact label for chart axes."""
+        if self.subject is not None:
+            return f"S{self.subject}·N{self.night_no}"
+        return self.label
 
     def epoch_time(self, i: int) -> dt.datetime:
         return self.start + dt.timedelta(seconds=EPOCH_SEC * int(i))
@@ -91,15 +101,29 @@ def hypnogram_from_annotations(annotations, fallback_start=None):
     return hyp, start
 
 
+def parse_sleep_edf_key(key):
+    """'SC4012' -> ('01', 2). Returns (None, None) for other names."""
+    m = re.fullmatch(r"S[CT]\d(\d{2})(\d)", key)
+    if not m:
+        return None, None
+    return m.group(1), int(m.group(2))
+
+
 def load_night_from_hypnogram(key, psg_path, hyp_path):
     import mne
     mne.set_log_level("WARNING")
     ann = mne.read_annotations(hyp_path)
     hyp, start = hypnogram_from_annotations(ann, edf_start_time(hyp_path))
+    subject, night_no = parse_sleep_edf_key(key)
     night = Night(key=key, label=key, start=start, hyp=hyp,
-                  psg_path=psg_path, hyp_path=hyp_path)
+                  psg_path=psg_path, hyp_path=hyp_path,
+                  subject=subject, night_no=night_no)
     night.metrics = compute_metrics(night)
-    night.label = f"{key} · {night.metrics['wake_time'].strftime('%b %d')}"
+    date = night.metrics["wake_time"].strftime("%b %d")
+    if subject is not None:
+        night.label = f"Subject {subject} · Night {night_no} · {date}"
+    else:
+        night.label = f"{key} · {date}"
     return night
 
 
@@ -291,16 +315,15 @@ BANDS = [
 ]
 
 
-def eeg_features(night: Night, channel="EEG Fpz-Cz", max_epochs=60, seed=0):
-    """Return example 30 s EEG trace and average PSD for each stage."""
-    if night.demo or not night.psg_path:
-        return synthetic_eeg_features(night, seed=seed)
+def load_eeg_signal(night: Night, channel="EEG Fpz-Cz"):
+    """Read one EEG channel from the PSG file.
+
+    Returns (data in µV, sampling rate, offset in seconds of hypnogram
+    epoch 0 relative to the start of the PSG)."""
+    import warnings
 
     import mne
-    from scipy.signal import welch
     mne.set_log_level("WARNING")
-
-    import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         raw = mne.io.read_raw_edf(night.psg_path, preload=False)
@@ -309,14 +332,32 @@ def eeg_features(night: Night, channel="EEG Fpz-Cz", max_epochs=60, seed=0):
     raw.pick([channel])
     fs = float(raw.info["sfreq"])
     data = raw.get_data()[0] * 1e6          # volts -> microvolts
-
-    # Offset of hypnogram start relative to the PSG start
     meas = raw.info["meas_date"]
     offset = 0.0
     if meas is not None:
         offset = (night.start - meas.replace(tzinfo=None)).total_seconds()
+    return data, fs, offset
 
+
+def epoch_trace(signal, i):
+    """30 s of EEG for hypnogram epoch i, or None if outside the recording."""
+    data, fs, offset = signal
     spe = int(EPOCH_SEC * fs)
+    a = int((offset + i * EPOCH_SEC) * fs)
+    if a < 0 or a + spe > len(data):
+        return None
+    return data[a:a + spe]
+
+
+def eeg_features(night: Night, signal=None, max_epochs=60, seed=0):
+    """Return example 30 s EEG trace and average PSD for each stage."""
+    if night.demo or not night.psg_path:
+        return synthetic_eeg_features(night, seed=seed)
+
+    from scipy.signal import welch
+    if signal is None:
+        signal = load_eeg_signal(night)
+    fs = signal[1]
     rng = np.random.default_rng(seed)
     out = {}
     for code in CLINICAL_LABELS:
@@ -330,10 +371,7 @@ def eeg_features(night: Night, channel="EEG Fpz-Cz", max_epochs=60, seed=0):
             continue
 
         def seg(i):
-            a = int((offset + i * EPOCH_SEC) * fs)
-            if a < 0 or a + spe > len(data):
-                return None
-            return data[a:a + spe]
+            return epoch_trace(signal, i)
 
         example = seg(idx[len(idx) // 2])
         pick = rng.choice(idx, size=min(max_epochs, len(idx)), replace=False)
@@ -349,9 +387,26 @@ def eeg_features(night: Night, channel="EEG Fpz-Cz", max_epochs=60, seed=0):
     return out
 
 
+def synthetic_trace(code, seed=0):
+    """One synthetic 30 s EEG epoch for a stage (demo mode)."""
+    return _synthetic_maker(np.random.default_rng(seed))(code)
+
+
 def synthetic_eeg_features(night: Night, seed=0):
     from scipy.signal import welch
-    rng = np.random.default_rng(seed + len(night.hyp))
+    make = _synthetic_maker(np.random.default_rng(seed + len(night.hyp)))
+    fs = 100.0
+    out = {}
+    for code in CLINICAL_LABELS:
+        traces = [make(code) for _ in range(12)]
+        f, p = welch(np.vstack(traces), fs=fs, nperseg=int(4 * fs), axis=-1)
+        keep = (f >= 0.5) & (f <= 30)
+        out[code] = {"trace": traces[0], "fs": fs,
+                     "freqs": f[keep], "psd": p.mean(axis=0)[keep]}
+    return out
+
+
+def _synthetic_maker(rng):
     fs = 100.0
     t = np.arange(0, EPOCH_SEC, 1 / fs)
 
@@ -386,14 +441,7 @@ def synthetic_eeg_features(night: Night, seed=0):
             return base + osc(6, 12) + saw * np.exp(-((t - 15) ** 2) / 40)
         return base
 
-    out = {}
-    for code in CLINICAL_LABELS:
-        traces = [make(code) for _ in range(12)]
-        f, p = welch(np.vstack(traces), fs=fs, nperseg=int(4 * fs), axis=-1)
-        keep = (f >= 0.5) & (f <= 30)
-        out[code] = {"trace": traces[0], "fs": fs,
-                     "freqs": f[keep], "psd": p.mean(axis=0)[keep]}
-    return out
+    return make
 
 
 # --------------------------------------------------------------------------

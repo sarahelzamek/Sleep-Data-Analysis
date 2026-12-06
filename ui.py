@@ -196,8 +196,28 @@ div[data-testid="stButtonGroup"] button[aria-checked="true"] {{
 .o-legend {{ display:flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: .85rem; margin: 4px 0 6px 4px; }}
 .o-legend i {{ display:inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }}
 
-.o-learn h4 {{ margin: 0 0 6px 0 !important; font-size: 1.05rem; }}
-.o-learn p {{ color: #C9CEE0; line-height: 1.6; margin: 0; font-size: .94rem; }}
+/* greeting */
+.o-hello {{ margin: .2rem 0 1.4rem 0; }}
+.o-hello .hi {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -.03em; color: var(--text); line-height: 1.1;
+  background: linear-gradient(90deg, #FFFFFF, #B9CCFF 60%, #C9B5FF); -webkit-background-clip: text;
+  background-clip: text; -webkit-text-fill-color: transparent; }}
+.o-hello .msg {{ color: var(--muted); font-size: 1.05rem; margin-top: .35rem; }}
+
+/* inline explanations */
+.o-note {{ color: #B5BBD0; font-size: .92rem; line-height: 1.6; margin: -.35rem 0 .9rem 0; max-width: 820px; }}
+.o-note b {{ color: var(--text); font-weight: 600; }}
+.o-ring .desc {{ color: var(--faint); font-size: .82rem; line-height: 1.45; margin-top: 8px; }}
+.o-crow .desc {{ color: var(--faint); font-size: .82rem; line-height: 1.45; margin-top: 7px; }}
+.o-tile .hint {{ line-height: 1.4; }}
+
+/* comparison table */
+.o-ctable {{ width: 100%; border-collapse: collapse; }}
+.o-ctable th {{ text-align: left; color: var(--muted); font-size: .78rem; font-weight: 600; letter-spacing: .08em;
+  text-transform: uppercase; padding: 0 10px 10px 0; }}
+.o-ctable td {{ padding: 12px 10px 12px 0; border-top: 1px solid rgba(255,255,255,.06); vertical-align: top; }}
+.o-ctable td.m b {{ color: var(--text); font-weight: 600; }}
+.o-ctable td.m div {{ color: var(--faint); font-size: .8rem; line-height: 1.4; margin-top: 3px; max-width: 360px; }}
+.o-ctable td.v {{ color: var(--text); font-weight: 600; white-space: nowrap; }}
 </style>
 """
 
@@ -217,6 +237,19 @@ def header(eyebrow: str, title: str, sub: str = ""):
       <div class="o-title">{html.escape(title)}</div>
       <div class="o-sub">{html.escape(sub)}</div>
     </div>""")
+
+
+def greeting(name: str, message: str = ""):
+    show(f"""
+    <div class="o-hello o-fade">
+      <div class="hi">Hi, {html.escape(name)}</div>
+      <div class="msg">{html.escape(message)}</div>
+    </div>""")
+
+
+def note(markup: str):
+    """A short plain-language explanation shown right under a section."""
+    show(f'<div class="o-note o-fade">{markup}</div>')
 
 
 def section(title: str, aside: str = ""):
@@ -253,7 +286,7 @@ def ring_svg(value: float, display: str, unit: str = "", size: int = 168,
 
 
 def rings(items):
-    """items: list of dicts with value, display, unit, name, tag, colors."""
+    """items: list of dicts with value, display, unit, name, tag, colors, desc."""
     parts = []
     for i, it in enumerate(items):
         tag = it.get("tag", "")
@@ -263,11 +296,13 @@ def rings(items):
           {ring_svg(it['value'], it['display'], it.get('unit', ''), colors=it.get('colors', ('#DCE5FF', '#8FA6FF')))}
           <div class="name">{html.escape(it['name'])}</div>
           <div class="tag" style="color:{tag_color}">{html.escape(tag)}</div>
+          {f'<div class="desc">{it["desc"]}</div>' if it.get("desc") else ""}
         </div>""")
     show(f'<div class="o-rings">{"".join(parts)}</div>')
 
 
-def contributors(contribs: dict, rating_fn):
+def contributors(contribs: dict, rating_fn, descriptions: dict | None = None):
+    descriptions = descriptions or {}
     rows = []
     for i, (name, (score, value)) in enumerate(contribs.items()):
         r = rating_fn(score)
@@ -277,6 +312,7 @@ def contributors(contribs: dict, rating_fn):
           <div class="top"><b>{html.escape(name)}</b><span>{html.escape(value)} · <span style="color:{col}">{r}</span></span></div>
           <div class="o-track"><div class="o-fill" style="width:{score:.0f}%;
             background:linear-gradient(90deg,{col}88,{col}); animation-delay:{i * .07}s"></div></div>
+          {f'<div class="desc">{descriptions[name]}</div>' if name in descriptions else ""}
         </div>""")
     show(f'<div class="o-card o-fade"><div class="o-contrib">{"".join(rows)}</div></div>')
 
@@ -324,14 +360,27 @@ def banner(markup: str):
     show(f'<div class="o-banner o-fade">{markup}</div>')
 
 
-def learn_card(title: str, body: str):
-    show(f'<div class="o-card o-learn o-fade"><h4>{html.escape(title)}</h4><p>{body}</p></div>')
-
-
 def fmt_dur(minutes: float) -> str:
     minutes = int(round(minutes))
     h, m = divmod(minutes, 60)
     return f"{h}h {m}m" if h else f"{m}m"
+
+
+# --------------------------------------------------------------------------
+# Interactive charts
+# --------------------------------------------------------------------------
+
+CHART_CONFIG = {
+    "displaylogo": False,
+    "scrollZoom": False,
+    "modeBarButtonsToRemove": ["select2d", "lasso2d", "autoScale2d", "toggleSpikelines"],
+    "toImageButtonOptions": {"format": "png", "filename": "sleep-chart", "scale": 2},
+}
+
+
+def chart(fig, key, **kw):
+    """Render a Plotly figure with hover, zoom, pan, reset and PNG download."""
+    return st.plotly_chart(fig, width="stretch", config=CHART_CONFIG, key=key, **kw)
 
 
 # --------------------------------------------------------------------------
@@ -350,6 +399,8 @@ def plot_layout(**kw):
         yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,.06)", zeroline=False,
                    tickfont=dict(color=MUTED, size=12), title_font=dict(color=MUTED)),
         showlegend=False,
+        modebar=dict(bgcolor="rgba(0,0,0,0)", color=MUTED, activecolor=ACCENT),
+        legend=dict(itemclick="toggle", itemdoubleclick="toggleothers"),
     )
     for k, v in kw.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):

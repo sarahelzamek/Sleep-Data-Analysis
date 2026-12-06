@@ -17,9 +17,11 @@ _trapz = getattr(np, "trapezoid", None) or np.trapz
 import ui
 from analysis import validate_files
 from sleep_core import (BANDS, CLINICAL_LABELS, CODE_TO_GROUP, EPOCH_SEC,
-                        GROUPS, clock, demo_nights, discover_subjects,
-                        eeg_features, load_night_from_hypnogram, rating,
-                        segments)
+                        clock, demo_nights, discover_subjects, eeg_features,
+                        epoch_trace, load_eeg_signal, load_night_from_hypnogram,
+                        rating, segments, synthetic_trace)
+
+USER_NAME = "Sarah"
 
 st.set_page_config(page_title="Sleep EEG Dashboard", page_icon="🌙",
                    layout="wide", initial_sidebar_state="collapsed")
@@ -48,6 +50,46 @@ def load_custom_subjects():
 
 
 # --------------------------------------------------------------------------
+# Plain-language explanations, shown next to the numbers they describe
+# --------------------------------------------------------------------------
+
+EXPLAIN = {
+    "Sleep score": "A 0–100 summary of the six contributors below. "
+                   "<b>85+</b> is optimal and <b>70–84</b> is good.",
+    "Total sleep": "Time actually asleep (light + deep + REM). Most adults need "
+                   "<b>7–9 hours</b>; the ring fills at 8.",
+    "Efficiency": "Share of the night spent asleep between first dozing off and "
+                  "finally waking. Above <b>85%</b> is healthy.",
+}
+
+CONTRIB_EXPLAIN = {
+    "Total sleep": "Full marks between 7 and 9 hours of sleep.",
+    "Efficiency": "Full marks when you're asleep at least 90% of the night.",
+    "Restfulness": "How unbroken the night was. Up to 2 wake-ups and 10 minutes awake are free.",
+    "REM sleep": "Dreaming sleep that supports memory and mood. Ideal is 20–25% of sleep.",
+    "Deep sleep": "Slow-wave sleep, when the body recovers most. Ideal is 13–23% of sleep.",
+    "Timing": "The midpoint of your sleep. Between 2 and 4 AM lines up best with the body clock.",
+}
+
+STAGE_EXPLAIN = {
+    "Awake": "brief wake-ups after first falling asleep. A few are normal; you rarely remember them.",
+    "REM": "rapid-eye-movement sleep, when most vivid dreaming happens. It helps memory and "
+           "mood and gets longer toward morning.",
+    "Light": "stages N1 and N2. N1 is the doorway into sleep; N2 is stable light sleep with "
+             "sleep spindles, and usually fills about half the night.",
+    "Deep": "stage N3, or slow-wave sleep. Large, slow delta waves dominate while the body "
+            "repairs tissue and strengthens immunity. It's concentrated early in the night.",
+}
+
+BAND_EXPLAIN = (
+    "<b>Delta</b> (0.5–4 Hz) is the slow wave of deep sleep · <b>Theta</b> (4–8 Hz) appears "
+    "as you drift off · <b>Alpha</b> (8–12 Hz) is relaxed wakefulness with eyes closed · "
+    "<b>Sigma</b> (12–15 Hz) holds the sleep spindles of N2 · <b>Beta</b> (15–30 Hz) is "
+    "alert, active thinking."
+)
+
+
+# --------------------------------------------------------------------------
 # Cached loaders
 # --------------------------------------------------------------------------
 
@@ -61,9 +103,16 @@ def cached_demo():
     return demo_nights()
 
 
+@st.cache_resource(show_spinner=False, max_entries=2)
+def cached_signal(_night, key):
+    return load_eeg_signal(_night)
+
+
 @st.cache_data(show_spinner=False)
 def cached_eeg(_night, key):
-    return eeg_features(_night)
+    if _night.demo:
+        return eeg_features(_night)
+    return eeg_features(_night, signal=cached_signal(_night, key))
 
 
 # --------------------------------------------------------------------------
@@ -112,6 +161,12 @@ with st.sidebar:
                     st.success(f"{name} added.")
                     st.rerun()
 
+    st.markdown("---")
+    st.caption(
+        "**About the data** — recordings come from the Sleep-EDF Expanded database on "
+        "PhysioNet: overnight polysomnography with expert-scored 30-second hypnograms "
+        "(Rechtschaffen & Kales, with stages 3 and 4 merged into N3).")
+
 # --------------------------------------------------------------------------
 # Build the list of nights
 # --------------------------------------------------------------------------
@@ -136,7 +191,7 @@ by_key = {n.key: n for n in nights}
 keys = [n.key for n in nights]
 
 if st.session_state.get("night") not in by_key:
-    st.session_state.night = keys[-1]
+    st.session_state.night = keys[0]
 if "pending_night" in st.session_state:
     st.session_state.night = st.session_state.pop("pending_night")
 
@@ -147,8 +202,15 @@ def step(delta):
 
 
 # --------------------------------------------------------------------------
-# Top bar: night picker
+# Greeting + night picker
 # --------------------------------------------------------------------------
+
+night = by_key[st.session_state.night]
+m = night.metrics
+
+ui.greeting(USER_NAME,
+            f"Here's your night of {m['bedtime'].strftime('%B %d')} — "
+            f"{ui.fmt_dur(m['tst'])} of sleep and a score of {m['score']}.")
 
 c_prev, c_sel, c_next = st.columns([1, 6, 1], vertical_alignment="center")
 c_prev.button("←", on_click=step, args=(-1,), width="stretch", help="Previous night")
@@ -156,8 +218,6 @@ c_sel.selectbox("Night", keys, key="night", format_func=lambda k: by_key[k].labe
                 label_visibility="collapsed")
 c_next.button("→", on_click=step, args=(1,), width="stretch", help="Next night")
 
-night = by_key[st.session_state.night]
-m = night.metrics
 if night.demo:
     ui.banner("✨ <b>Demo mode</b> — these nights are synthetic. Point the sidebar at a "
               "Sleep-EDF folder (or upload a PSG + Hypnogram) to see real recordings.")
@@ -169,6 +229,7 @@ if night.demo:
 
 LANES = ["Awake", "REM", "Light", "Deep"]
 CLIN_LANES = ["Wake", "REM", "N1", "N2", "N3"]
+COMPARE_COLORS = ("#B9CCFF", "#C9A2FF")
 
 
 def hypnogram_fig(n, clinical=False, height=300, pad_epochs=20, show_line=True):
@@ -193,14 +254,13 @@ def hypnogram_fig(n, clinical=False, height=300, pad_epochs=20, show_line=True):
         color_of = lambda g: ui.STAGE_COLORS[g]
         groups = LANES
 
-    # connector line
     if show_line:
         xs, ys = [], []
         for g, s, e in runs:
             xs += [n.epoch_time(s), n.epoch_time(e)]
             ys += [label_of(g), label_of(g)]
         fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color="rgba(255,255,255,.18)", width=1),
-                                 hoverinfo="skip", line_shape="hv"))
+                                 hoverinfo="skip", line_shape="hv", showlegend=False))
 
     for g in groups:
         rs = [(s, e) for gg, s, e in runs if gg == g]
@@ -219,29 +279,76 @@ def hypnogram_fig(n, clinical=False, height=300, pad_epochs=20, show_line=True):
             hovertemplate="<b>%{y}</b><br>%{customdata[0]} – %{customdata[1]}<br>%{customdata[2]}<extra></extra>",
         ))
     fig.update_layout(**ui.plot_layout(
-        height=height, barmode="overlay", bargap=0.2,
+        height=height, barmode="overlay", bargap=0.2, dragmode="zoom",
         xaxis=dict(type="date", tickformat="%I %p", showgrid=True, gridcolor="rgba(255,255,255,.05)"),
         yaxis=dict(categoryorder="array", categoryarray=list(reversed(lanes)), showgrid=False,
-                   tickfont=dict(size=13, color=ui.TEXT), title_font=dict(color=ui.MUTED)),
+                   tickfont=dict(size=13, color=ui.TEXT), title_font=dict(color=ui.MUTED),
+                   fixedrange=True),
     ))
     return fig
 
 
 def donut_fig(n):
     mm = n.metrics["minutes"]
-    labels = LANES
-    vals = [mm[g] for g in labels]
+    vals = [mm[g] for g in LANES]
     fig = go.Figure(go.Pie(
-        labels=labels, values=vals, hole=.72, sort=False, direction="clockwise",
-        marker=dict(colors=[ui.STAGE_COLORS[g] for g in labels], line=dict(color=ui.BG, width=3)),
+        labels=LANES, values=vals, hole=.72, sort=False, direction="clockwise",
+        marker=dict(colors=[ui.STAGE_COLORS[g] for g in LANES], line=dict(color=ui.BG, width=3)),
         textinfo="none", hovertemplate="<b>%{label}</b><br>%{value:.0f} min · %{percent}<extra></extra>",
     ))
     fig.update_layout(**ui.plot_layout(
-        height=290, margin=dict(l=10, r=10, t=10, b=10),
+        height=300, margin=dict(l=10, r=10, t=10, b=10), showlegend=True,
+        legend=dict(orientation="h", y=-0.05, x=0.5, xanchor="center", font=dict(color=ui.TEXT)),
         annotations=[dict(text=f"<b style='font-size:26px;color:{ui.TEXT}'>{ui.fmt_dur(n.metrics['tst'])}</b>"
                              f"<br><span style='color:{ui.MUTED}'>asleep</span>",
                           showarrow=False, font=dict(size=13))],
     ))
+    return fig
+
+
+STAGE_LEVEL = {"Awake": 3, "REM": 2, "Light": 1, "Deep": 0}
+
+
+def overlay_hypnogram_fig(pairs, height=330):
+    """Hypnograms of several nights on one axis: hours since falling asleep."""
+    fig = go.Figure()
+    for (n, color, name) in pairs:
+        mm = n.metrics
+        period = n.hyp[mm["first_epoch"]:mm["last_epoch"] + 1]
+        hours = np.arange(len(period) + 1) * EPOCH_SEC / 3600
+        groups = [CODE_TO_GROUP[int(c)] for c in period] + [CODE_TO_GROUP[int(period[-1])]]
+        clocks = [clock(n.epoch_time(mm["first_epoch"] + i)) for i in range(len(groups))]
+        fig.add_trace(go.Scatter(
+            x=hours, y=[STAGE_LEVEL[g] for g in groups], mode="lines", line_shape="hv",
+            line=dict(color=color, width=2), name=name,
+            customdata=np.stack([groups, clocks], axis=-1),
+            hovertemplate=f"<b>{name}</b> · %{{customdata[0]}} · %{{customdata[1]}}<extra></extra>"))
+    fig.update_layout(**ui.plot_layout(
+        height=height, showlegend=True, hovermode="x unified", dragmode="zoom",
+        legend=dict(orientation="h", y=-0.22, font=dict(color=ui.TEXT)),
+        xaxis=dict(title="hours since falling asleep", showgrid=True, gridcolor="rgba(255,255,255,.05)",
+                   rangeslider=dict(visible=True, thickness=.06, bgcolor="rgba(255,255,255,.03)")),
+        yaxis=dict(tickvals=list(STAGE_LEVEL.values()), ticktext=list(STAGE_LEVEL.keys()),
+                   range=[-0.4, 3.4], fixedrange=True, tickfont=dict(size=13, color=ui.TEXT))))
+    return fig
+
+
+def radar_fig(series, height=380):
+    """series: list of (contributors dict name -> score, color, label)."""
+    fig = go.Figure()
+    for contribs, color, name in series:
+        cats = list(contribs)
+        vals = [contribs[c] for c in cats]
+        fig.add_trace(go.Scatterpolar(
+            r=vals + vals[:1], theta=cats + cats[:1], fill="toself", name=name,
+            line=dict(color=color, width=2), opacity=.85, hovertemplate=f"<b>{name}</b><br>%{{theta}} · %{{r:.0f}}/100<extra></extra>"))
+    fig.update_layout(**ui.plot_layout(
+        height=height, showlegend=True, margin=dict(l=40, r=40, t=30, b=30),
+        legend=dict(orientation="h", y=-0.08, font=dict(color=ui.TEXT)),
+        polar=dict(bgcolor="rgba(0,0,0,0)",
+                   radialaxis=dict(range=[0, 100], gridcolor="rgba(255,255,255,.08)",
+                                   tickfont=dict(color=ui.FAINT, size=10), angle=90, showline=False),
+                   angularaxis=dict(gridcolor="rgba(255,255,255,.08)", tickfont=dict(color=ui.TEXT, size=12)))))
     return fig
 
 
@@ -250,18 +357,16 @@ def donut_fig(n):
 # --------------------------------------------------------------------------
 
 def headline(score):
-    r = rating(score)
     return {"Optimal": "Your sleep was optimal",
             "Good": "You slept well",
-            "Pay attention": "Your sleep needs attention"}[r]
+            "Pay attention": "Your sleep needs attention"}[rating(score)]
 
 
 def insight_text(mm):
-    tips = []
     c = mm["contributors"]
     weakest = min(c, key=lambda k: c[k][0])
     strongest = max(c, key=lambda k: c[k][0])
-    tips.append(f"Your strongest contributor was <b>{strongest.lower()}</b>")
+    first = f"Your strongest contributor was <b>{strongest.lower()}</b>"
     if c[weakest][0] < 85:
         advice = {
             "Total sleep": "aim for 7–9 hours by moving bedtime a little earlier",
@@ -271,52 +376,67 @@ def insight_text(mm):
             "Deep sleep": "regular exercise and less late caffeine support deep sleep",
             "Timing": "a consistent schedule near the middle of the night helps",
         }[weakest]
-        tips.append(f"while <b>{weakest.lower()}</b> has the most room to grow — {advice}.")
-    else:
-        tips.append("and every contributor is in a healthy range. Keep it up.")
-    return f"{tips[0]}, {tips[1]}" if len(tips) > 1 else tips[0] + "."
+        return f"{first}, while <b>{weakest.lower()}</b> has the most room to grow — {advice}."
+    return f"{first}, and every contributor is in a healthy range. Keep it up."
 
 
 def score_colors(score):
-    r = rating(score)
     return {"Optimal": ("#E2FFF4", "#79D9B8"), "Good": ("#E3EAFF", "#8FA6FF"),
-            "Pay attention": ("#FFE7D6", "#F0A274")}[r]
+            "Pay attention": ("#FFE7D6", "#F0A274")}[rating(score)]
+
+
+def average_metrics(ns):
+    """Average the numbers of several nights into a metrics-like dict."""
+    mean = lambda f: float(np.mean([f(n.metrics) for n in ns]))
+    names = list(ns[0].metrics["contributors"])
+    return {
+        "score": round(mean(lambda x: x["score"])),
+        "tst": mean(lambda x: x["tst"]),
+        "efficiency": mean(lambda x: x["efficiency"]),
+        "awakenings": mean(lambda x: x["awakenings"]),
+        "waso": mean(lambda x: x["waso"]),
+        "minutes": {g: mean(lambda x, g=g: x["minutes"][g]) for g in LANES},
+        "contributors": {k: (mean(lambda x, k=k: x["contributors"][k][0]), "") for k in names},
+        "cycles": mean(lambda x: x["cycles"]),
+    }
 
 
 # --------------------------------------------------------------------------
 # Pages
 # --------------------------------------------------------------------------
 
-tab_today, tab_sleep, tab_brain, tab_trends, tab_learn = st.tabs(
-    ["Today", "Sleep", "Brain waves", "Trends", "Learn"])
+tab_today, tab_sleep, tab_brain, tab_trends, tab_compare = st.tabs(
+    ["Today", "Sleep", "Brain waves", "Trends", "Compare"])
 
 # ---------------------------- Today ---------------------------------------
 with tab_today:
     ui.header(f"Sleep · {m['wake_time'].strftime('%A, %B %d')}", headline(m["score"]),
-              f"{clock(m['bedtime'])} – {clock(m['wake_time'])}  ·  {night.key}")
+              f"{clock(m['bedtime'])} – {clock(m['wake_time'])}  ·  {night.label}")
     st.write("")
     tst_h = m["tst"] / 60
     ui.rings([
         dict(value=m["score"], display=str(m["score"]), unit="SCORE", name="Sleep score",
-             tag=rating(m["score"]), colors=score_colors(m["score"]),
-             tip="Weighted combination of the six contributors below"),
+             tag=rating(m["score"]), colors=score_colors(m["score"]), desc=EXPLAIN["Sleep score"]),
         dict(value=min(tst_h / 8, 1) * 100, display=ui.fmt_dur(m["tst"]).replace(" ", ""),
              unit="TOTAL SLEEP", name="Total sleep", tag=rating(m["contributors"]["Total sleep"][0]),
-             colors=("#E9E2FF", "#A98BFF"), tip="Ring fills at 8 hours"),
+             colors=("#E9E2FF", "#A98BFF"), desc=EXPLAIN["Total sleep"]),
         dict(value=m["efficiency"], display=f"{m['efficiency']:.0f}%", unit="EFFICIENCY",
              name="Efficiency", tag=rating(m["contributors"]["Efficiency"][0]),
-             colors=("#DFF6FF", "#6FC3F0"), tip="Time asleep ÷ time from sleep onset to final wake"),
+             colors=("#DFF6FF", "#6FC3F0"), desc=EXPLAIN["Efficiency"]),
     ])
     st.write("")
     ui.insight("✦", insight_text(m))
 
-    ui.section("Contributors", "Hover a bar for its score")
-    ui.contributors(m["contributors"], rating)
+    ui.section("Contributors", "Each scored 0–100")
+    ui.note("These six pieces add up to your sleep score. Total sleep counts for 30%, "
+            "efficiency, restfulness, REM and deep sleep 15% each, and timing 10%.")
+    ui.contributors(m["contributors"], rating, CONTRIB_EXPLAIN)
 
-    ui.section("Sleep stages", f"{clock(m['bedtime'])} – {clock(m['wake_time'])}")
+    ui.section("Sleep stages", "Hover for times · drag to zoom · double-click to reset")
+    ui.note("Your night moves through stages in cycles of roughly 90 minutes. "
+            "Deep sleep usually comes early and REM gets longer toward morning.")
     ui.legend()
-    st.plotly_chart(hypnogram_fig(night, height=250), width="stretch",
-                    config={"displayModeBar": False}, key="hyp_today")
+    ui.chart(hypnogram_fig(night, height=250), key="hyp_today")
 
 # ---------------------------- Sleep ---------------------------------------
 with tab_sleep:
@@ -324,50 +444,55 @@ with tab_sleep:
               f"{m['cycles']} sleep cycles · {m['awakenings']} awakenings")
     st.write("")
     ui.tiles([
-        ("Total sleep", ui.fmt_dur(m["tst"]), "", "Light + Deep + REM"),
-        ("Time in bed", ui.fmt_dur(m["time_in_bed"]), "", "Sleep onset → final wake"),
-        ("Efficiency", f"{m['efficiency']:.0f}", "%", "≥ 85% is healthy"),
-        ("Awake (WASO)", f"{m['waso']:.0f}", "min", "Wake after sleep onset"),
-        ("Restorative", f"{m['restorative_pct']:.0f}", "%", "REM + Deep share"),
+        ("Total sleep", ui.fmt_dur(m["tst"]), "", "Time asleep in light, deep and REM sleep"),
+        ("Time in bed", ui.fmt_dur(m["time_in_bed"]), "", "From first falling asleep to final wake-up"),
+        ("Efficiency", f"{m['efficiency']:.0f}", "%", "Share of that time asleep. 85%+ is healthy"),
+        ("Awake (WASO)", f"{m['waso']:.0f}", "min", "Wake After Sleep Onset: minutes awake once asleep"),
+        ("Restorative", f"{m['restorative_pct']:.0f}", "%", "Deep + REM share, where most recovery happens"),
         ("REM latency", f"{m['rem_latency']:.0f}" if m["rem_latency"] is not None else "–", "min",
-         "Sleep onset → first REM"),
+         "Time from falling asleep to first dream (REM) period"),
     ])
 
-    ui.section("Hypnogram", "Drag to zoom · double-click to reset")
+    ui.section("Hypnogram", "Drag to zoom · use the slider below to scroll")
+    ui.note("A hypnogram is a map of your night. Each block is the stage you were in, scored by a "
+            "sleep technologist from 30-second slices of brain, eye and muscle activity.")
     mode = st.segmented_control("Stage view", ["Simple", "Clinical (AASM)"], default="Simple",
                                 label_visibility="collapsed", key="hyp_mode")
     clinical = mode == "Clinical (AASM)"
     if clinical:
-        st.caption("Wake · REM · N1 · N2 · N3 — N1 + N2 make up *Light*, N3 is *Deep*.")
+        ui.note("The clinical view splits light sleep into <b>N1</b> (drowsy transition) and "
+                "<b>N2</b> (stable light sleep); <b>N3</b> is deep sleep.")
     else:
         ui.legend()
     fig = hypnogram_fig(night, clinical=clinical, height=360)
-    fig.update_layout(dragmode="zoom", xaxis_rangeslider=dict(visible=True, thickness=.07,
-                                                              bgcolor="rgba(255,255,255,.03)"))
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False}, key="hyp_detail")
+    fig.update_layout(xaxis_rangeslider=dict(visible=True, thickness=.07, bgcolor="rgba(255,255,255,.03)"))
+    ui.chart(fig, key="hyp_detail")
 
-    ui.section("Time in each stage")
+    ui.section("Time in each stage", "Click a legend item to hide it")
     left, right = st.columns([3, 2], gap="large")
     with left:
         ui.stage_breakdown(m["minutes"], m["time_in_bed"])
         st.write("")
+        ui.note("<br>".join(f"<b>{g}</b> — {STAGE_EXPLAIN[g]}" for g in LANES))
         with st.expander("Clinical breakdown (AASM stages)"):
             cm = m["clinical_minutes"]
             for c in [0, 1, 2, 3, 4]:
                 st.markdown(f"**{CLINICAL_LABELS[c]}** — {cm[c]:.1f} min "
                             f"({cm[c] / m['time_in_bed'] * 100:.1f}%)")
     with right:
-        st.plotly_chart(donut_fig(night), width="stretch",
-                        config={"displayModeBar": False}, key="donut")
+        ui.chart(donut_fig(night), key="donut")
 
 # ---------------------------- Brain waves ---------------------------------
 with tab_brain:
     ui.header("EEG · Fpz-Cz", "Brain waves by stage",
               "Each sleep stage has a distinct electrical signature")
     st.write("")
+    ui.note("The EEG records tiny voltages from the brain through electrodes on the forehead "
+            "(Fpz) and the top of the head (Cz). Sleep experts read its rhythm and size to tell "
+            "the stages apart, and this page shows what they look at.")
     load_eeg = night.demo or st.session_state.get(f"eeg_{night.key}", False)
     if not load_eeg:
-        st.info("Loading the raw EEG reads the full PSG file and can take a few seconds.")
+        st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds.")
         if st.button("Load EEG for this night", type="primary"):
             st.session_state[f"eeg_{night.key}"] = True
             st.rerun()
@@ -392,16 +517,22 @@ with tab_brain:
             trace_fig.update_layout(**ui.plot_layout(
                 height=260, xaxis=dict(title="seconds", showgrid=True, gridcolor="rgba(255,255,255,.04)"),
                 yaxis=dict(title="µV")))
-            ui.section(f"30-second example · {CLINICAL_LABELS[pick]}",
-                       {0: "Fast, low-amplitude activity with alpha (8–12 Hz)",
-                        1: "Slowing into theta (4–8 Hz)",
-                        2: "Sleep spindles & K-complexes",
-                        3: "Large, slow delta waves (0.5–4 Hz)",
-                        4: "Mixed, low-amplitude — looks almost awake"}[pick])
-            st.plotly_chart(trace_fig, width="stretch", config={"displayModeBar": False},
-                            key="eeg_trace")
+            ui.section(f"30-second example · {CLINICAL_LABELS[pick]}", "Drag to zoom into a wave")
+            ui.note({0: "Awake: fast, low-amplitude activity. With eyes closed, a steady "
+                        "<b>alpha rhythm</b> (8–12 Hz) often shows up.",
+                     1: "N1: the alpha rhythm fades and slower <b>theta</b> waves (4–8 Hz) take over "
+                        "as you drift off.",
+                     2: "N2: look for <b>sleep spindles</b> (short bursts around 13 Hz) and "
+                        "<b>K-complexes</b> (single big dips), which help keep you asleep.",
+                     3: "N3: large, slow <b>delta waves</b> (0.5–4 Hz). This is the deepest, hardest "
+                        "to wake from sleep.",
+                     4: "REM: mixed, low-amplitude activity that looks almost awake, even though "
+                        "the body's muscles are relaxed."}[pick])
+            ui.chart(trace_fig, key="eeg_trace")
 
             ui.section("Power spectrum", "Click legend items to toggle stages")
+            ui.note("This shows how much of each frequency the brain produced, averaged over many "
+                    "30-second epochs of each stage. " + BAND_EXPLAIN)
             psd = go.Figure()
             band_tint = ["rgba(40,58,158,.18)", "rgba(79,123,247,.12)", "rgba(233,230,242,.07)",
                          "rgba(143,182,255,.10)", "rgba(255,255,255,.04)"]
@@ -415,16 +546,17 @@ with tab_brain:
                     line=dict(color=ui.CLINICAL_COLORS[c] if c != 3 else "#6F86F0",
                               width=3 if c == pick else 1.6),
                     opacity=1 if c == pick else .55,
-                    hovertemplate=f"<b>{CLINICAL_LABELS[c]}</b> · %{{x:.1f}} Hz<br>%{{y:.2f}} µV²/Hz<extra></extra>"))
+                    hovertemplate=f"<b>{CLINICAL_LABELS[c]}</b> · %{{y:.2f}} µV²/Hz<extra></extra>"))
             psd.update_layout(**ui.plot_layout(
-                height=340, showlegend=True,
+                height=340, showlegend=True, hovermode="x unified",
                 legend=dict(orientation="h", y=-0.18, font=dict(color=ui.TEXT)),
                 xaxis=dict(title="Hz", range=[0.5, 30], showgrid=False),
                 yaxis=dict(title="µV²/Hz", type="log")))
-            st.plotly_chart(psd, width="stretch", config={"displayModeBar": False}, key="psd")
+            ui.chart(psd, key="psd")
 
-            # Relative band power
-            ui.section("Relative band power")
+            ui.section("Relative band power", "Click a band in the legend to hide it")
+            ui.note("The same spectrum split into bands, as a share of total power. Notice delta "
+                    "climbing from Wake to N3, then dropping again in REM.")
             bp = go.Figure()
             band_colors = ["#283A9E", "#4F7BF7", "#E9E6F2", "#8FB6FF", "#B9A8FF"]
             for (bname, lo, hi), bc in zip(BANDS, band_colors):
@@ -440,155 +572,313 @@ with tab_brain:
             bp.update_layout(**ui.plot_layout(barmode="stack", height=320, showlegend=True,
                                               legend=dict(orientation="h", y=-0.15, font=dict(color=ui.TEXT)),
                                               yaxis=dict(title="% of power", range=[0, 100])))
-            st.plotly_chart(bp, width="stretch", config={"displayModeBar": False}, key="bandpower")
+            ui.chart(bp, key="bandpower")
+
+            # ---- epoch explorer
+            ui.section("Walk through the night", "Click the timeline or drag the slider")
+            ui.note("Pick any moment of the night to see the actual 30 seconds of EEG recorded "
+                    "then, and the stage the scorer gave it.")
+            first, last = m["first_epoch"], m["last_epoch"]
+            epochs = list(range(first, last + 1))
+            if "pending_epoch" in st.session_state:
+                st.session_state.epoch_pick = st.session_state.pop("pending_epoch")
+            if st.session_state.get("epoch_pick") not in epochs:
+                st.session_state.epoch_pick = epochs[len(epochs) // 3]
+            ep = st.session_state.epoch_pick
+
+            tl = go.Figure()
+            sub = night.hyp[first:last + 1]
+            times = [night.epoch_time(i) for i in epochs]
+            groups = [CODE_TO_GROUP[int(c)] for c in sub]
+            tl.add_trace(go.Scatter(
+                x=times, y=[STAGE_LEVEL[g] for g in groups], mode="lines+markers", line_shape="hv",
+                line=dict(color="rgba(185,204,255,.55)", width=1.5),
+                marker=dict(size=7, color=[ui.STAGE_COLORS[g] for g in groups], opacity=.0001),
+                customdata=np.stack([epochs, groups, [clock(x) for x in times]], axis=-1),
+                hovertemplate="<b>%{customdata[1]}</b> · %{customdata[2]}<br>click to view<extra></extra>"))
+            tl.add_shape(type="line", x0=night.epoch_time(ep), x1=night.epoch_time(ep), y0=-0.4, y1=3.4,
+                         line=dict(color="#FFFFFF", width=2))
+            tl.update_layout(**ui.plot_layout(
+                height=200, hovermode="closest", clickmode="event+select", dragmode=False,
+                xaxis=dict(type="date", tickformat="%I %p", fixedrange=True),
+                yaxis=dict(tickvals=list(STAGE_LEVEL.values()), ticktext=list(STAGE_LEVEL.keys()),
+                           range=[-0.4, 3.4], fixedrange=True, showgrid=False,
+                           tickfont=dict(color=ui.TEXT))))
+            tev = ui.chart(tl, key="epoch_timeline", on_select="rerun", selection_mode="points")
+            try:
+                tpts = tev.selection.points if tev else []
+            except AttributeError:
+                tpts = []
+            if tpts:
+                cd = tpts[0].get("customdata")
+                clicked = int(cd[0]) if cd else epochs[tpts[0]["point_index"]]
+                if clicked != ep:
+                    st.session_state.pending_epoch = clicked
+                    st.session_state.pop("epoch_timeline", None)
+                    st.rerun()
+
+            st.select_slider("Moment", options=epochs, key="epoch_pick", label_visibility="collapsed",
+                             format_func=lambda i: f"{clock(night.epoch_time(i))} · "
+                                                   f"{CLINICAL_LABELS[int(night.hyp[i])]}")
+            code = int(night.hyp[ep])
+            if night.demo:
+                seg, fs = synthetic_trace(code, seed=ep), 100.0
+            else:
+                sig = cached_signal(night, night.key)
+                seg, fs = epoch_trace(sig, ep), sig[1]
+            if seg is None:
+                st.caption("No EEG was recorded at that moment.")
+            else:
+                col = ui.CLINICAL_COLORS[code] if code != 3 else "#6F86F0"
+                ef = go.Figure(go.Scatter(
+                    x=np.arange(len(seg)) / fs, y=seg, mode="lines", line=dict(color=col, width=1.2),
+                    hovertemplate="%{x:.2f}s · %{y:.1f} µV<extra></extra>"))
+                ef.update_layout(**ui.plot_layout(
+                    height=240, title=dict(text=f"{clock(night.epoch_time(ep))} · {CLINICAL_LABELS[code]}",
+                                           font=dict(color=ui.TEXT, size=14), x=0.01),
+                    margin=dict(l=12, r=12, t=40, b=10),
+                    xaxis=dict(title="seconds", showgrid=True, gridcolor="rgba(255,255,255,.04)"),
+                    yaxis=dict(title="µV")))
+                ui.chart(ef, key="epoch_trace")
 
 # ---------------------------- Trends --------------------------------------
 with tab_trends:
-    ui.header("Trends", f"{len(nights)} nights",
-              "Click any bar to open that night")
+    ui.header("Trends", f"{len(nights)} nights", "Click any bar to open that night")
     st.write("")
-    scores = [n.metrics["score"] for n in nights]
-    avg = lambda f: float(np.mean([f(n.metrics) for n in nights]))
+
+    subj_ids = sorted({n.subject for n in nights if n.subject is not None})
+    shown = nights
+    if len(subj_ids) > 1:
+        chosen = st.multiselect("Subjects", subj_ids, default=subj_ids, key="trend_subjects",
+                                format_func=lambda s: f"Subject {s}",
+                                help="Pick which people's nights to include.")
+        shown = [n for n in nights if n.subject is None or n.subject in chosen] or nights
+
+    scores = [n.metrics["score"] for n in shown]
+    avg = lambda f: float(np.mean([f(n.metrics) for n in shown]))
     ui.tiles([
         ("Average score", f"{np.mean(scores):.0f}", "", rating(np.mean(scores))),
-        ("Average sleep", ui.fmt_dur(avg(lambda x: x["tst"])), "", "per night"),
-        ("Avg efficiency", f"{avg(lambda x: x['efficiency']):.0f}", "%", ""),
+        ("Average sleep", ui.fmt_dur(avg(lambda x: x["tst"])), "", "per night, 7–9 h is the target"),
+        ("Avg efficiency", f"{avg(lambda x: x['efficiency']):.0f}", "%", "85%+ is healthy"),
         ("Avg awakenings", f"{avg(lambda x: x['awakenings']):.1f}", "", "per night"),
     ])
 
-    ui.section("Sleep score")
-    labels = [n.label for n in nights]
+    METRICS = {
+        "Sleep score": (lambda x: x["score"], "", "%{y:.0f}", "Your overall 0–100 score for each night."),
+        "Total sleep": (lambda x: x["tst"] / 60, "hours", "%{y:.1f} h",
+                        "Hours actually asleep. The shaded band is the healthy 7–9 hour range."),
+        "Efficiency": (lambda x: x["efficiency"], "%", "%{y:.0f}%",
+                       "Share of the night spent asleep. 85% and above is healthy."),
+        "Deep sleep": (lambda x: x["minutes"]["Deep"], "minutes", "%{y:.0f} min",
+                       "Minutes of slow-wave sleep, the most physically restorative stage."),
+        "REM sleep": (lambda x: x["minutes"]["REM"], "minutes", "%{y:.0f} min",
+                      "Minutes of dreaming sleep, which supports memory and mood."),
+        "Awakenings": (lambda x: x["awakenings"], "", "%{y:.0f}",
+                       "Times you woke up after first falling asleep. Fewer means more consolidated sleep."),
+    }
+    ui.section("Night by night", "Hover for values · click a bar to open that night")
+    metric = st.segmented_control("Metric", list(METRICS), default="Sleep score",
+                                  label_visibility="collapsed", key="trend_metric") or "Sleep score"
+    fn, unit, fmt, desc = METRICS[metric]
+    ui.note(desc + " The dashed line is the average.")
+    labels = [n.short for n in shown]
+    vals = [fn(n.metrics) for n in shown]
     sfig = go.Figure(go.Bar(
-        x=labels, y=scores, customdata=[n.key for n in nights],
-        marker=dict(color=[ui.RATING_COLORS[rating(s)] for s in scores], cornerradius=8,
-                    line=dict(width=[3 if n.key == night.key else 0 for n in nights], color="#FFFFFF")),
-        text=scores, textposition="outside", textfont=dict(color=ui.TEXT),
-        hovertemplate="<b>%{x}</b><br>Score %{y}<extra></extra>"))
-    sfig.update_layout(**ui.plot_layout(height=300, yaxis=dict(range=[0, 108], showgrid=False, visible=False),
+        x=labels, y=vals, customdata=[[n.key, n.label] for n in shown],
+        marker=dict(color=[ui.RATING_COLORS[rating(n.metrics["score"])] for n in shown], cornerradius=8,
+                    line=dict(width=[3 if n.key == night.key else 0 for n in shown], color="#FFFFFF")),
+        hovertemplate=f"<b>%{{customdata[1]}}</b><br>{metric}: {fmt}<extra></extra>"))
+    sfig.add_hline(y=float(np.mean(vals)), line=dict(color="rgba(255,255,255,.45)", dash="dash", width=1.5),
+                   annotation_text=f"avg {np.mean(vals):.1f}", annotation_font=dict(color=ui.MUTED))
+    if metric == "Total sleep":
+        sfig.add_hrect(y0=7, y1=9, fillcolor="rgba(158,230,207,.08)", line_width=0)
+    sfig.update_layout(**ui.plot_layout(height=320, yaxis=dict(title=unit, showgrid=True),
                                         xaxis=dict(type="category"), clickmode="event+select",
-                                        bargap=0.65 if len(nights) < 5 else 0.3))
-    ev = st.plotly_chart(sfig, width="stretch", config={"displayModeBar": False},
-                         on_select="rerun", selection_mode="points", key="score_chart")
+                                        bargap=0.65 if len(shown) < 5 else 0.3))
+    ev = ui.chart(sfig, key="score_chart", on_select="rerun", selection_mode="points")
     try:
         pts = ev.selection.points if ev else []
     except AttributeError:
         pts = []
     if pts:
-        clicked = pts[0].get("customdata") or nights[pts[0]["point_index"]].key
-        if isinstance(clicked, list):
-            clicked = clicked[0]
+        cd = pts[0].get("customdata")
+        clicked = cd[0] if cd else shown[pts[0]["point_index"]].key
         if clicked != night.key:
             st.session_state.pending_night = clicked
             st.session_state.pop("score_chart", None)
             st.rerun()
+    st.caption("Bar colour shows each night's score rating: green optimal, blue good, orange needs attention.")
 
-    ui.section("Stages per night", "Hours")
+    ui.section("Stages per night", "Click a stage in the legend to hide it")
+    ui.note("How each night was split between stages. Hide <b>Light</b> to compare deep and REM "
+            "sleep more easily.")
     stk = go.Figure()
     for g in ["Deep", "Light", "REM", "Awake"]:
-        stk.add_trace(go.Bar(x=labels, y=[n.metrics["minutes"][g] / 60 for n in nights], name=g,
+        stk.add_trace(go.Bar(x=labels, y=[n.metrics["minutes"][g] / 60 for n in shown], name=g,
                              marker=dict(color=ui.STAGE_COLORS[g]),
+                             customdata=[n.label for n in shown],
                              hovertemplate=f"<b>{g}</b> · %{{y:.1f}} h<extra></extra>"))
-    stk.update_layout(**ui.plot_layout(barmode="stack", height=320, showlegend=True,
+    stk.update_layout(**ui.plot_layout(barmode="stack", height=340, showlegend=True, hovermode="x unified",
                                        legend=dict(orientation="h", y=-0.2, font=dict(color=ui.TEXT)),
-                                       xaxis=dict(type="category")))
-    st.plotly_chart(stk, width="stretch", config={"displayModeBar": False}, key="stack")
+                                       xaxis=dict(type="category"), yaxis=dict(title="hours")))
+    ui.chart(stk, key="stack")
 
-    # ---- compare two nights
-    ui.section("Compare two nights")
+    ui.section("Deep sleep vs. total sleep", "Each dot is a night · hover for details")
+    ui.note("Do longer nights bring more deep sleep? Points higher up had more deep sleep, and "
+            "points further right were longer nights.")
+    sc = go.Figure()
+    groups_by_subj = {}
+    for n in shown:
+        groups_by_subj.setdefault(n.subject or "Demo", []).append(n)
+    palette = ["#B9CCFF", "#C9A2FF", "#9EE6CF", "#F4B998", "#8FB6FF", "#F0A2C8",
+               "#E9E6F2", "#6FC3F0", "#FFD98A", "#A98BFF"]
+    for i, (sid, ns) in enumerate(sorted(groups_by_subj.items())):
+        sc.add_trace(go.Scatter(
+            x=[n.metrics["tst"] / 60 for n in ns], y=[n.metrics["minutes"]["Deep"] for n in ns],
+            mode="markers", name=f"Subject {sid}" if sid != "Demo" else "Demo nights",
+            marker=dict(size=13, color=palette[i % len(palette)], line=dict(color=ui.BG, width=1.5)),
+            customdata=[[n.label, n.metrics["score"]] for n in ns],
+            hovertemplate="<b>%{customdata[0]}</b><br>%{x:.1f} h asleep · %{y:.0f} min deep"
+                          "<br>score %{customdata[1]}<extra></extra>"))
+    sc.update_layout(**ui.plot_layout(height=360, showlegend=len(groups_by_subj) > 1,
+                                      legend=dict(orientation="h", y=-0.2, font=dict(color=ui.TEXT)),
+                                      xaxis=dict(title="hours asleep", showgrid=True,
+                                                 gridcolor="rgba(255,255,255,.05)"),
+                                      yaxis=dict(title="deep sleep (min)")))
+    ui.chart(sc, key="scatter")
+
+# ---------------------------- Compare -------------------------------------
+with tab_compare:
+    ui.header("Compare", "Put two nights side by side",
+              "See exactly what changed between nights, or against your average")
+    st.write("")
     if len(nights) < 2:
         st.caption("Add another night to compare.")
     else:
+        cmp_mode = st.segmented_control("Compare with", ["Another night", "Average of all nights"],
+                                        default="Another night", label_visibility="collapsed",
+                                        key="cmp_mode") or "Another night"
         ca, cb = st.columns(2)
         k1 = ca.selectbox("Night A", keys, index=keys.index(night.key),
                           format_func=lambda k: by_key[k].label, key="cmp_a")
-        k2 = cb.selectbox("Night B", keys, index=(keys.index(night.key) - 1) % len(keys),
-                          format_func=lambda k: by_key[k].label, key="cmp_b")
-        A, B = by_key[k1], by_key[k2]
-        with ca:
-            ui.rings([dict(value=A.metrics["score"], display=str(A.metrics["score"]), unit="SCORE",
-                           name=A.label, tag=rating(A.metrics["score"]), colors=score_colors(A.metrics["score"]))])
-        with cb:
-            ui.rings([dict(value=B.metrics["score"], display=str(B.metrics["score"]), unit="SCORE",
-                           name=B.label, tag=rating(B.metrics["score"]), colors=score_colors(B.metrics["score"]))])
+        A = by_key[k1]
+        if cmp_mode == "Another night":
+            sibling = next((n.key for n in nights if n.subject is not None and n.subject == A.subject
+                            and n.key != A.key), None)
+            default_b = sibling or keys[(keys.index(k1) - 1) % len(keys)]
+            k2 = cb.selectbox("Night B", keys, index=keys.index(default_b),
+                              format_func=lambda k: by_key[k].label, key=f"cmp_b_{k1}")
+            B = by_key[k2]
+            mA, mB, nameA, nameB = A.metrics, B.metrics, A.short, B.short
+        else:
+            cb.selectbox("Night B", ["Average of all nights"], disabled=True, key="cmp_b_avg")
+            B = None
+            mA, mB, nameA, nameB = A.metrics, average_metrics(nights), A.short, "Average"
 
+        # One-sentence summary of the biggest differences
+        diffs = [
+            ("deep sleep", mA["minutes"]["Deep"] - mB["minutes"]["Deep"], "min"),
+            ("REM sleep", mA["minutes"]["REM"] - mB["minutes"]["REM"], "min"),
+            ("total sleep", mA["tst"] - mB["tst"], "min"),
+            ("time awake", mA["waso"] - mB["waso"], "min"),
+        ]
+        big = sorted(diffs, key=lambda d: -abs(d[1]))[:2]
+        parts = [f"<b>{abs(d):.0f} {u} {'more' if d > 0 else 'less'}</b> {nm}" for nm, d, u in big if abs(d) >= 1]
+        score_d = mA["score"] - mB["score"]
+        summary = (f"<b>{nameA}</b> scored <b>{abs(score_d)} point{'s' if abs(score_d) != 1 else ''} "
+                   f"{'higher' if score_d > 0 else 'lower'}</b> than {nameB}" if score_d else
+                   f"<b>{nameA}</b> scored the same as {nameB}")
+        if parts:
+            summary += ", with " + " and ".join(parts) + "."
+        else:
+            summary += "."
+        ui.insight("⇄", summary)
+        st.write("")
+
+        with ca:
+            ui.rings([dict(value=mA["score"], display=str(mA["score"]), unit="SCORE",
+                           name=A.label, tag=rating(mA["score"]), colors=score_colors(mA["score"]))])
+        with cb:
+            ui.rings([dict(value=mB["score"], display=str(mB["score"]), unit="SCORE",
+                           name=B.label if B else f"Average of {len(nights)} nights",
+                           tag=rating(mB["score"]), colors=score_colors(mB["score"]))])
+
+        ui.section("Score contributors", "Hover a point · click the legend to hide a night")
+        ui.note("The further out a point reaches, the better that part of the night scored. "
+                "Where the shapes differ is where the two nights differ.")
+        ui.chart(radar_fig([({k: v[0] for k, v in mA["contributors"].items()}, COMPARE_COLORS[0], nameA),
+                            ({k: v[0] for k, v in mB["contributors"].items()}, COMPARE_COLORS[1], nameB)]),
+                 key="cmp_radar")
+
+        if B is not None:
+            ui.section("Hypnograms, lined up", "Drag to zoom · hover to read both nights")
+            ui.note("Both nights start at the moment of falling asleep, so you can see whether "
+                    "the cycles, deep sleep and REM lined up or drifted apart.")
+            ui.chart(overlay_hypnogram_fig([(A, COMPARE_COLORS[0], nameA), (B, COMPARE_COLORS[1], nameB)]),
+                     key="cmp_overlay")
+
+        ui.section("Time in each stage", "Click the legend to hide a night")
         cmp = go.Figure()
-        for N, col, nm in [(A, "#B9CCFF", A.label), (B, "#A98BFF", B.label)]:
-            cmp.add_trace(go.Bar(x=LANES, y=[N.metrics["minutes"][g] for g in LANES], name=nm,
+        for mm, col, nm in [(mA, COMPARE_COLORS[0], nameA), (mB, COMPARE_COLORS[1], nameB)]:
+            cmp.add_trace(go.Bar(x=LANES, y=[mm["minutes"][g] for g in LANES], name=nm,
                                  marker=dict(color=col, cornerradius=6),
-                                 hovertemplate=f"<b>{nm}</b><br>%{{x}} · %{{y:.0f}} min<extra></extra>"))
-        cmp.update_layout(**ui.plot_layout(barmode="group", height=300, showlegend=True,
+                                 hovertemplate=f"<b>{nm}</b> · %{{y:.0f}} min<extra></extra>"))
+        cmp.update_layout(**ui.plot_layout(barmode="group", height=320, showlegend=True,
+                                           hovermode="x unified",
                                            legend=dict(orientation="h", y=-0.15, font=dict(color=ui.TEXT)),
                                            yaxis=dict(title="minutes")))
-        st.plotly_chart(cmp, width="stretch", config={"displayModeBar": False}, key="cmp")
+        ui.chart(cmp, key="cmp")
 
         def delta(a, b, fmt, better_high=True):
             d = a - b
-            good = (d >= 0) == better_high
-            arrow = "▲" if d > 0 else "▼" if d < 0 else "•"
-            col = ui.RATING_COLORS["Optimal"] if good or d == 0 else ui.RATING_COLORS["Pay attention"]
+            if abs(d) < 1e-9:
+                return f"<span style='color:{ui.MUTED}'>• same</span>"
+            good = (d > 0) == better_high
+            arrow = "▲" if d > 0 else "▼"
+            col = ui.RATING_COLORS["Optimal"] if good else ui.RATING_COLORS["Pay attention"]
             return f"<span style='color:{col}'>{arrow} {fmt(abs(d))}</span>"
 
         rows = [
-            ("Total sleep", A.metrics["tst"], B.metrics["tst"], ui.fmt_dur, True),
-            ("Efficiency", A.metrics["efficiency"], B.metrics["efficiency"], lambda v: f"{v:.0f}%", True),
-            ("Awakenings", A.metrics["awakenings"], B.metrics["awakenings"], lambda v: f"{v:.0f}", False),
-            ("WASO", A.metrics["waso"], B.metrics["waso"], lambda v: f"{v:.0f} min", False),
-            ("Deep", A.metrics["minutes"]["Deep"], B.metrics["minutes"]["Deep"], ui.fmt_dur, True),
-            ("REM", A.metrics["minutes"]["REM"], B.metrics["minutes"]["REM"], ui.fmt_dur, True),
+            ("Sleep score", mA["score"], mB["score"], lambda v: f"{v:.0f}", True,
+             "Overall 0–100 rating of the night."),
+            ("Total sleep", mA["tst"], mB["tst"], ui.fmt_dur, True,
+             "Time actually asleep. 7–9 hours is the target."),
+            ("Efficiency", mA["efficiency"], mB["efficiency"], lambda v: f"{v:.0f}%", True,
+             "Share of the night spent asleep."),
+            ("Awakenings", mA["awakenings"], mB["awakenings"], lambda v: f"{v:.0f}", False,
+             "Times woken up after first falling asleep. Fewer is better."),
+            ("Time awake (WASO)", mA["waso"], mB["waso"], lambda v: f"{v:.0f} min", False,
+             "Minutes spent awake after first falling asleep. Less is better."),
+            ("Deep sleep", mA["minutes"]["Deep"], mB["minutes"]["Deep"], ui.fmt_dur, True,
+             "Slow-wave sleep, when the body recovers."),
+            ("REM sleep", mA["minutes"]["REM"], mB["minutes"]["REM"], ui.fmt_dur, True,
+             "Dreaming sleep that supports memory and mood."),
+            ("Light sleep", mA["minutes"]["Light"], mB["minutes"]["Light"], ui.fmt_dur, None,
+             "N1 + N2. Normal, but not as restorative as deep or REM."),
         ]
+
+        def cell_delta(a, b, f, hi):
+            if hi is None:
+                d = a - b
+                return f"<span style='color:{ui.MUTED}'>{'▲' if d > 0 else '▼' if d < 0 else '•'} {f(abs(d))}</span>"
+            return delta(a, b, f, hi)
+
         body = "".join(
-            f"<div class='o-crow'><div class='top'><b>{n}</b>"
-            f"<span>{f(a)} vs {f(b)} &nbsp; {delta(a, b, f, hi)}</span></div></div>"
-            for n, a, b, f, hi in rows)
-        ui.show(f"<div class='o-card o-fade'><div class='o-contrib'>{body}</div></div>")
+            f"<tr><td class='m'><b>{n}</b><div>{why}</div></td>"
+            f"<td class='v'>{f(a)}</td><td class='v'>{f(b)}</td><td class='v'>{cell_delta(a, b, f, hi)}</td></tr>"
+            for n, a, b, f, hi, why in rows)
+        ui.section("The numbers", "Green means A did better, orange means B did")
+        ui.show(f"<div class='o-card o-fade'><table class='o-ctable'><tr><th>Metric</th>"
+                f"<th>{nameA}</th><th>{nameB}</th><th>Difference</th></tr>{body}</table></div>")
 
-# ---------------------------- Learn ---------------------------------------
-with tab_learn:
-    ui.header("Learn", "Understanding your night", "What each number means and how it's calculated")
-    st.write("")
-    cols = st.columns(2, gap="medium")
-    cards = [
-        ("Sleep score",
-         "A 0–100 summary built from six contributors: total sleep (30%), efficiency, restfulness, "
-         "REM and deep sleep (15% each) and timing (10%). <b>85+</b> is optimal, <b>70–84</b> good."),
-        ("Light sleep (N1 + N2)",
-         "N1 is the brief transition from wake to sleep. N2 is stable light sleep marked by sleep "
-         "spindles and K-complexes, and usually makes up about half the night."),
-        ("Deep sleep (N3)",
-         "Slow-wave sleep dominated by large delta waves. It's when the body does most physical "
-         "recovery and immune work, and it's concentrated in the first half of the night."),
-        ("REM sleep",
-         "Rapid-eye-movement sleep: vivid dreaming, memory consolidation and learning. REM periods "
-         "lengthen toward morning, so cutting a night short cuts REM the most."),
-        ("Efficiency",
-         "Time asleep divided by the time between first falling asleep and final waking. "
-         "Above 85% is considered healthy."),
-        ("WASO & awakenings",
-         "Wake After Sleep Onset is the total time awake after first falling asleep. Awakenings "
-         "count every return to wake. Lower values mean more consolidated sleep."),
-        ("Timing",
-         "Sleep whose midpoint falls roughly between 2 and 4 AM tends to line up best with the "
-         "body clock. Large shifts from night to night lower this contributor."),
-        ("About the data",
-         "Recordings come from the <b>Sleep-EDF Expanded</b> database on PhysioNet: overnight "
-         "polysomnography with expert-scored 30-second hypnograms (Rechtschaffen & Kales, with "
-         "stages 3 and 4 merged into N3)."),
-    ]
-    for i, (t, b) in enumerate(cards):
-        with cols[i % 2]:
-            ui.learn_card(t, b)
-            st.write("")
-
-    with st.expander("How is each contributor scored?"):
-        st.markdown(
-            "- **Total sleep** — 100 between 7 and 9 h, −22 per hour short, −15 per hour over\n"
-            "- **Efficiency** — 100 at ≥ 90 %, −3.5 per point below\n"
-            "- **Restfulness** — −3 per awakening beyond 2, −0.6 per WASO minute beyond 10\n"
-            "- **REM sleep** — 100 at 20–25 % of sleep, −4.5 per point outside\n"
-            "- **Deep sleep** — 100 at 13–23 % of sleep, −4.5 per point outside\n"
-            "- **Timing** — 100 when the midpoint is 2–4 AM, −25 per hour outside")
-    with st.expander("Original project quality score"):
-        st.markdown(
-            f"The original dashboard's score for this night is **{m['classic_score']}/100**. "
-            "It starts at 100 and subtracts penalties for under 7 h of sleep, more than 5 "
-            "awakenings and more than 30 minutes of WASO.")
+        with st.expander("How the sleep score is calculated"):
+            st.markdown(
+                "- **Total sleep** (30%) — 100 between 7 and 9 h, −22 per hour short, −15 per hour over\n"
+                "- **Efficiency** (15%) — 100 at ≥ 90 %, −3.5 per point below\n"
+                "- **Restfulness** (15%) — −3 per awakening beyond 2, −0.6 per WASO minute beyond 10\n"
+                "- **REM sleep** (15%) — 100 at 20–25 % of sleep, −4.5 per point outside\n"
+                "- **Deep sleep** (15%) — 100 at 13–23 % of sleep, −4.5 per point outside\n"
+                "- **Timing** (10%) — 100 when the midpoint is 2–4 AM, −25 per hour outside\n\n"
+                f"The original project's simpler quality score for night A is "
+                f"**{A.metrics['classic_score']}/100**: it starts at 100 and subtracts penalties for "
+                "under 7 h of sleep, more than 5 awakenings and more than 30 minutes awake.")
