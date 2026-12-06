@@ -98,6 +98,7 @@ section[data-testid="stSidebar"] * {{ color: var(--text); }}
 .stTabs [role="tab"] p {{ font-size: .95rem; font-weight: 600; }}
 .stTabs [role="tab"] {{ display: flex !important; align-items: center; justify-content: center; cursor: pointer; }}
 .stTabs [role="tablist"] {{ align-items: center; }}
+.stTabs [data-testid="stTabHighlight"], .stTabs [data-testid="stTabBorder"] {{ display: none !important; }}
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {{ display: none; }}
 
 /* ---------- inputs ---------- */
