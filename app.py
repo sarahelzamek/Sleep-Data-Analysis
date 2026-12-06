@@ -18,8 +18,9 @@ import ui
 from analysis import validate_files
 from sleep_core import (BANDS, CLINICAL_LABELS, CODE_TO_GROUP, EPOCH_SEC,
                         clock, demo_nights, discover_subjects, eeg_features,
-                        epoch_trace, load_eeg_signal, load_night_from_hypnogram,
-                        rating, segments, synthetic_trace)
+                        ensure_psg, epoch_trace, fetch_hypnograms,
+                        load_eeg_signal, load_night_from_hypnogram, rating,
+                        segments, synthetic_trace)
 
 USER_NAME = "Sarah"
 
@@ -31,9 +32,11 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SUBJECT_DB = os.path.join(APP_DIR, "subjects.json")
 UPLOAD_DIR = os.path.join(APP_DIR, "data", "custom_subjects")
 
+DATA_DIR = os.path.join(APP_DIR, "sleep-edf-database-expanded-1.0.0", "sleep-cassette")
+
 DEFAULT_FOLDERS = [
     os.environ.get("SLEEP_EDF_DIR", ""),
-    os.path.join(APP_DIR, "sleep-edf-database-expanded-1.0.0", "sleep-cassette"),
+    DATA_DIR,
     r"C:\Users\cierr\Documents\BME_PYTH\sleep_final"
     r"\sleep-edf-database-expanded-1.0.0\sleep-cassette",
 ]
@@ -103,8 +106,18 @@ def cached_demo():
     return demo_nights()
 
 
+@st.cache_resource(show_spinner=False)
+def download_real_data(folder):
+    """First launch without the dataset: fetch the hypnograms from PhysioNet."""
+    try:
+        return fetch_hypnograms(folder)
+    except Exception as e:
+        return str(e)
+
+
 @st.cache_resource(show_spinner=False, max_entries=2)
 def cached_signal(_night, key):
+    ensure_psg(_night)
     return load_eeg_signal(_night)
 
 
@@ -121,7 +134,13 @@ def cached_eeg(_night, key):
 
 with st.sidebar:
     st.markdown("### 🌙 Data")
-    guess = next((f for f in DEFAULT_FOLDERS if f and os.path.isdir(f)), "")
+    if not discover_subjects(DATA_DIR) and not any(
+            f and discover_subjects(f) for f in DEFAULT_FOLDERS if f != DATA_DIR):
+        with st.spinner("Downloading Sleep-EDF hypnograms from PhysioNet…"):
+            result = download_real_data(DATA_DIR)
+        if isinstance(result, str):
+            st.warning(f"Couldn't download the Sleep-EDF data ({result}). Showing demo nights.")
+    guess = next((f for f in DEFAULT_FOLDERS if f and discover_subjects(f)), "")
     folder = st.text_input("Sleep-EDF folder", value=guess,
                            help="Folder containing *-PSG.edf and *-Hypnogram.edf files. "
                                 "You can also set the SLEEP_EDF_DIR environment variable.")
@@ -492,12 +511,15 @@ with tab_brain:
             "the stages apart, and this page shows what they look at.")
     load_eeg = night.demo or st.session_state.get(f"eeg_{night.key}", False)
     if not load_eeg:
-        st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds.")
+        st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds"
+                + ("." if os.path.exists(night.psg_path or "") else
+                   " (the first time, it also downloads about 50 MB from PhysioNet)."))
         if st.button("Load EEG for this night", type="primary"):
             st.session_state[f"eeg_{night.key}"] = True
             st.rerun()
     else:
-        with st.spinner("Reading EEG and computing spectra…"):
+        with st.spinner("Downloading and reading EEG…" if not night.demo
+                        and not os.path.exists(night.psg_path or "") else "Reading EEG and computing spectra…"):
             try:
                 feats = cached_eeg(night, night.key + ("demo" if night.demo else ""))
             except Exception as e:

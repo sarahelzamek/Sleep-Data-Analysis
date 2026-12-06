@@ -14,7 +14,10 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-With no dataset, the app opens in **demo mode** with seven synthetic nights so you can explore every screen.
+On first launch the app downloads the hypnograms of the first 10 Sleep-EDF subjects
+(20 nights, a few KB each) from PhysioNet, so it opens with real data. Each night's EEG
+recording (about 50 MB) is downloaded the first time you open it on the **Brain waves** tab.
+If there's no internet connection, the app falls back to **demo mode** with seven synthetic nights.
 
 ## Use the real data
 

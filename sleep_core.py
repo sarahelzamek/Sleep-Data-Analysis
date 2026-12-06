@@ -132,22 +132,74 @@ def load_night_from_hypnogram(key, psg_path, hyp_path):
 # --------------------------------------------------------------------------
 
 def discover_subjects(folder: str) -> dict:
-    """Return {subject: {"psg": path, "hyp": path}} for a Sleep-EDF folder."""
+    """Return {subject: {"psg": path, "hyp": path}} for a Sleep-EDF folder.
+
+    A night only needs its hypnogram to be listed; the PSG path is filled in
+    with the standard Sleep-EDF name even if that file hasn't been downloaded
+    yet (it is fetched on demand for the EEG views)."""
     subjects = {}
     if not folder or not os.path.isdir(folder):
         return subjects
     files = os.listdir(folder)
-    psgs = sorted(f for f in files if f.endswith("-PSG.edf"))
-    hyps = [f for f in files if "Hypnogram.edf" in f]
-    for psg in psgs:
-        subject = psg[:6]
-        match = next((h for h in hyps if h.startswith(subject)), None)
-        if match:
-            subjects[subject] = {
-                "psg": os.path.join(folder, psg),
-                "hyp": os.path.join(folder, match),
-            }
+    psgs = sorted(f for f in files if f.endswith("-PSG.edf") and os.path.getsize(os.path.join(folder, f)))
+    hyps = sorted(f for f in files if f.endswith("-Hypnogram.edf")
+                  and os.path.getsize(os.path.join(folder, f)))
+    for hyp in hyps:
+        subject = hyp[:6]
+        psg = next((p for p in psgs if p.startswith(subject)), f"{hyp[:7]}0-PSG.edf")
+        subjects[subject] = {
+            "psg": os.path.join(folder, psg),
+            "hyp": os.path.join(folder, hyp),
+        }
     return subjects
+
+
+# --------------------------------------------------------------------------
+# Download from PhysioNet (the dataset is too large to keep in git)
+# --------------------------------------------------------------------------
+
+PHYSIONET_INDEX = "https://physionet.org/files/sleep-edfx/1.0.0/sleep-cassette/"
+PHYSIONET_FILES = "https://physionet-open.s3.amazonaws.com/sleep-edfx/1.0.0/sleep-cassette/"
+
+
+def _download(url, dest):
+    """Download to a temporary name first so a failed transfer never leaves
+    a half-written file behind."""
+    import urllib.request
+    tmp = dest + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": "sleep-dashboard"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+    os.replace(tmp, dest)
+
+
+def fetch_hypnograms(folder, n_subjects=10):
+    """Download the hypnograms (a few KB each) of the first Sleep-EDF
+    cassette subjects. Returns the number of files now present."""
+    import urllib.request
+    os.makedirs(folder, exist_ok=True)
+    req = urllib.request.Request(PHYSIONET_INDEX, headers={"User-Agent": "sleep-dashboard"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        listing = r.read().decode("utf-8", errors="ignore")
+    wanted = {f"{i:02d}" for i in range(n_subjects)}
+    names = sorted({f for f in re.findall(r"SC4\d{3}[A-Z0-9]{2}-Hypnogram\.edf", listing)
+                    if f[3:5] in wanted})
+    for name in names:
+        dest = os.path.join(folder, name)
+        if not (os.path.exists(dest) and os.path.getsize(dest)):
+            _download(PHYSIONET_FILES + name, dest)
+    return len(names)
+
+
+def ensure_psg(night):
+    """Make sure the night's PSG recording is on disk, downloading it from
+    PhysioNet if needed (about 50 MB)."""
+    path = night.psg_path
+    if not path or (os.path.exists(path) and os.path.getsize(path)):
+        return path
+    _download(PHYSIONET_FILES + os.path.basename(path), path)
+    return path
 
 
 # --------------------------------------------------------------------------
