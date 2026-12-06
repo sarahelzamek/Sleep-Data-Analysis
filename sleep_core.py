@@ -1,0 +1,445 @@
+"""
+Data loading, sleep metrics and scoring for the dashboard.
+
+Works with Sleep-EDF (PSG + Hypnogram .edf pairs). When no dataset is
+available, `demo_nights()` produces realistic synthetic nights so the
+interface can still be explored.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+
+EPOCH_SEC = 30
+
+# Raw Sleep-EDF stage codes -> internal codes (same as analysis.py)
+STAGE_MAP = {
+    "Sleep stage W": 0,
+    "Sleep stage 1": 1,
+    "Sleep stage 2": 2,
+    "Sleep stage 3": 3,
+    "Sleep stage 4": 3,
+    "Sleep stage R": 4,
+}
+
+# Consumer-style grouping used throughout the UI
+#   Awake = W, Light = N1 + N2, Deep = N3, REM = R
+GROUPS = ["Awake", "REM", "Light", "Deep"]
+CODE_TO_GROUP = {0: "Awake", 1: "Light", 2: "Light", 3: "Deep", 4: "REM"}
+CLINICAL_LABELS = {0: "Wake", 1: "N1", 2: "N2", 3: "N3", 4: "REM"}
+
+
+# --------------------------------------------------------------------------
+# Night container
+# --------------------------------------------------------------------------
+
+@dataclass
+class Night:
+    key: str
+    label: str
+    start: dt.datetime            # clock time of hypnogram epoch 0
+    hyp: np.ndarray               # stage code per 30 s epoch (0..4)
+    psg_path: str | None = None
+    hyp_path: str | None = None
+    demo: bool = False
+    metrics: dict = field(default_factory=dict)
+
+    def epoch_time(self, i: int) -> dt.datetime:
+        return self.start + dt.timedelta(seconds=EPOCH_SEC * int(i))
+
+
+# --------------------------------------------------------------------------
+# Hypnogram construction
+# --------------------------------------------------------------------------
+
+def edf_start_time(path):
+    """Read the recording start (date + time) straight from an EDF header."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(184).decode("ascii", errors="ignore")
+        d, t = head[168:176], head[176:184]
+        day, mon, yy = (int(x) for x in d.split("."))
+        hh, mi, ss = (int(x) for x in t.split("."))
+        year = 1900 + yy if yy >= 85 else 2000 + yy
+        return dt.datetime(year, mon, day, hh, mi, ss)
+    except (OSError, ValueError):
+        return None
+
+
+def hypnogram_from_annotations(annotations, fallback_start=None):
+    """Place stages by onset so gaps / 'Sleep stage ?' / movement keep
+    the timeline aligned. Unknown epochs are treated as Wake."""
+    onsets = np.asarray(annotations.onset, dtype=float)
+    durs = np.asarray(annotations.duration, dtype=float)
+    t0 = float(onsets.min()) if len(onsets) else 0.0
+    total = int(np.ceil((onsets + durs).max() - t0) // EPOCH_SEC) if len(onsets) else 0
+    hyp = np.zeros(max(total, 0), dtype=int)
+    for desc, on, du in zip(annotations.description, onsets, durs):
+        code = STAGE_MAP.get(desc, 0)
+        a = int((on - t0) // EPOCH_SEC)
+        b = a + int(du // EPOCH_SEC)
+        hyp[a:b] = code
+
+    start = annotations.orig_time or fallback_start
+    if start is None:
+        start = dt.datetime(2000, 1, 1, 22, 0)
+    start = start.replace(tzinfo=None) + dt.timedelta(seconds=t0)
+    return hyp, start
+
+
+def load_night_from_hypnogram(key, psg_path, hyp_path):
+    import mne
+    mne.set_log_level("WARNING")
+    ann = mne.read_annotations(hyp_path)
+    hyp, start = hypnogram_from_annotations(ann, edf_start_time(hyp_path))
+    night = Night(key=key, label=key, start=start, hyp=hyp,
+                  psg_path=psg_path, hyp_path=hyp_path)
+    night.metrics = compute_metrics(night)
+    night.label = f"{key} · {night.metrics['wake_time'].strftime('%b %d')}"
+    return night
+
+
+# --------------------------------------------------------------------------
+# Dataset discovery
+# --------------------------------------------------------------------------
+
+def discover_subjects(folder: str) -> dict:
+    """Return {subject: {"psg": path, "hyp": path}} for a Sleep-EDF folder."""
+    subjects = {}
+    if not folder or not os.path.isdir(folder):
+        return subjects
+    files = os.listdir(folder)
+    psgs = sorted(f for f in files if f.endswith("-PSG.edf"))
+    hyps = [f for f in files if "Hypnogram.edf" in f]
+    for psg in psgs:
+        subject = psg[:6]
+        match = next((h for h in hyps if h.startswith(subject)), None)
+        if match:
+            subjects[subject] = {
+                "psg": os.path.join(folder, psg),
+                "hyp": os.path.join(folder, match),
+            }
+    return subjects
+
+
+# --------------------------------------------------------------------------
+# Metrics + scoring
+# --------------------------------------------------------------------------
+
+def clock(t: dt.datetime) -> str:
+    """12-hour clock without a leading zero (portable across OSes)."""
+    return t.strftime("%I:%M %p").lstrip("0")
+
+
+def _clamp(v, lo=0.0, hi=100.0):
+    return float(max(lo, min(hi, v)))
+
+
+def rating(score: float) -> str:
+    if score >= 85:
+        return "Optimal"
+    if score >= 70:
+        return "Good"
+    return "Pay attention"
+
+
+def compute_metrics(night: Night) -> dict:
+    hyp = night.hyp
+    asleep = np.where(hyp > 0)[0]
+    if len(asleep) == 0:
+        raise ValueError("No sleep epochs in this hypnogram.")
+
+    first, last = int(asleep[0]), int(asleep[-1])
+    period = hyp[first:last + 1]
+
+    minutes = {g: 0.0 for g in GROUPS}
+    clinical = {c: 0.0 for c in CLINICAL_LABELS}
+    for code in period:
+        minutes[CODE_TO_GROUP[int(code)]] += EPOCH_SEC / 60
+        clinical[int(code)] += EPOCH_SEC / 60
+
+    tst = sum(minutes[g] for g in ("REM", "Light", "Deep"))
+    period_min = len(period) * EPOCH_SEC / 60
+    efficiency = tst / period_min * 100 if period_min else 0
+    waso = minutes["Awake"]
+
+    # Awakenings: wake runs of >= 1 epoch inside the sleep period
+    awakenings = int(np.sum((period[1:] == 0) & (period[:-1] > 0)))
+
+    # Latencies relative to sleep onset
+    rem_idx = np.where(period == 4)[0]
+    rem_latency = rem_idx[0] * EPOCH_SEC / 60 if len(rem_idx) else None
+    deep_idx = np.where(period == 3)[0]
+    deep_latency = deep_idx[0] * EPOCH_SEC / 60 if len(deep_idx) else None
+
+    bedtime = night.epoch_time(first)
+    wake_time = night.epoch_time(last + 1)
+    midpoint = bedtime + (wake_time - bedtime) / 2
+
+    rem_pct = minutes["REM"] / tst * 100 if tst else 0
+    deep_pct = minutes["Deep"] / tst * 100 if tst else 0
+    light_pct = minutes["Light"] / tst * 100 if tst else 0
+
+    # ---- contributor scores (0-100) -----------------------------------
+    hours = tst / 60
+    if 7 <= hours <= 9:
+        s_total = 100
+    elif hours < 7:
+        s_total = 100 - (7 - hours) * 22
+    else:
+        s_total = 100 - (hours - 9) * 15
+
+    s_eff = 100 if efficiency >= 90 else 100 - (90 - efficiency) * 3.5
+    s_rest = 100 - max(0, awakenings - 2) * 3 - max(0, waso - 10) * 0.6
+
+    def band(pct, lo, hi, k=4.5):
+        if lo <= pct <= hi:
+            return 100
+        return 100 - (lo - pct if pct < lo else pct - hi) * k
+
+    s_rem = band(rem_pct, 20, 25)
+    s_deep = band(deep_pct, 13, 23)
+
+    # Timing: midpoint between 02:00 and 04:00 is ideal
+    mid_h = midpoint.hour + midpoint.minute / 60
+    if mid_h > 12:
+        mid_h -= 24
+    off = 0 if 2 <= mid_h <= 4 else min(abs(mid_h - 2), abs(mid_h - 4))
+    s_timing = 100 - off * 25
+
+    contributors = {
+        "Total sleep": (_clamp(s_total), f"{int(hours)}h {int(round(tst % 60))}m"),
+        "Efficiency": (_clamp(s_eff), f"{efficiency:.0f}%"),
+        "Restfulness": (_clamp(s_rest), f"{awakenings} wake-ups"),
+        "REM sleep": (_clamp(s_rem), f"{rem_pct:.0f}%"),
+        "Deep sleep": (_clamp(s_deep), f"{deep_pct:.0f}%"),
+        "Timing": (_clamp(s_timing), clock(midpoint)),
+    }
+    weights = {"Total sleep": .30, "Efficiency": .15, "Restfulness": .15,
+               "REM sleep": .15, "Deep sleep": .15, "Timing": .10}
+    score = round(sum(contributors[k][0] * w for k, w in weights.items()))
+
+    # Original project's "custom quality score" (kept for reference)
+    classic = 100
+    classic -= 20 if hours < 6 else 10 if hours < 7 else 0
+    classic -= 15 if awakenings > 10 else 5 if awakenings > 5 else 0
+    classic -= 20 if waso > 60 else 10 if waso > 30 else 0
+
+    restorative = minutes["REM"] + minutes["Deep"]
+
+    return {
+        "first_epoch": first,
+        "last_epoch": last,
+        "tst": tst,
+        "time_in_bed": period_min,
+        "efficiency": efficiency,
+        "waso": waso,
+        "awakenings": awakenings,
+        "rem_latency": rem_latency,
+        "deep_latency": deep_latency,
+        "bedtime": bedtime,
+        "wake_time": wake_time,
+        "midpoint": midpoint,
+        "minutes": minutes,
+        "clinical_minutes": clinical,
+        "pct": {"REM": rem_pct, "Deep": deep_pct, "Light": light_pct},
+        "restorative": restorative,
+        "restorative_pct": restorative / tst * 100 if tst else 0,
+        "contributors": contributors,
+        "score": int(_clamp(score)),
+        "classic_score": max(classic, 0),
+        "cycles": count_cycles(period),
+    }
+
+
+def count_cycles(period: np.ndarray) -> int:
+    """Rough NREM-REM cycle count: number of REM bouts separated by >= 15 min."""
+    rem = np.where(period == 4)[0]
+    if len(rem) == 0:
+        return 0
+    gaps = np.diff(rem) > 30   # 30 epochs = 15 min
+    return int(1 + gaps.sum())
+
+
+def segments(hyp: np.ndarray, start_idx: int, end_idx: int):
+    """Yield (group, start_epoch, end_epoch) runs in [start_idx, end_idx)."""
+    out = []
+    if end_idx <= start_idx:
+        return out
+    cur = CODE_TO_GROUP[int(hyp[start_idx])]
+    s = start_idx
+    for i in range(start_idx + 1, end_idx):
+        g = CODE_TO_GROUP[int(hyp[i])]
+        if g != cur:
+            out.append((cur, s, i))
+            cur, s = g, i
+    out.append((cur, s, end_idx))
+    return out
+
+
+# --------------------------------------------------------------------------
+# EEG features (needs the PSG file)
+# --------------------------------------------------------------------------
+
+BANDS = [
+    ("Delta", 0.5, 4), ("Theta", 4, 8), ("Alpha", 8, 12),
+    ("Sigma", 12, 15), ("Beta", 15, 30),
+]
+
+
+def eeg_features(night: Night, channel="EEG Fpz-Cz", max_epochs=60, seed=0):
+    """Return example 30 s EEG trace and average PSD for each stage."""
+    if night.demo or not night.psg_path:
+        return synthetic_eeg_features(night, seed=seed)
+
+    import mne
+    from scipy.signal import welch
+    mne.set_log_level("WARNING")
+
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        raw = mne.io.read_raw_edf(night.psg_path, preload=False)
+    if channel not in raw.ch_names:
+        channel = next(c for c in raw.ch_names if c.startswith("EEG"))
+    raw.pick([channel])
+    fs = float(raw.info["sfreq"])
+    data = raw.get_data()[0] * 1e6          # volts -> microvolts
+
+    # Offset of hypnogram start relative to the PSG start
+    meas = raw.info["meas_date"]
+    offset = 0.0
+    if meas is not None:
+        offset = (night.start - meas.replace(tzinfo=None)).total_seconds()
+
+    spe = int(EPOCH_SEC * fs)
+    rng = np.random.default_rng(seed)
+    out = {}
+    for code in CLINICAL_LABELS:
+        idx = np.where(night.hyp == code)[0]
+        if code == 0:       # only use wake inside the sleep period
+            m = night.metrics
+            idx = idx[(idx >= m["first_epoch"]) & (idx <= m["last_epoch"])]
+            if len(idx) == 0:
+                idx = np.where(night.hyp == 0)[0]
+        if len(idx) == 0:
+            continue
+
+        def seg(i):
+            a = int((offset + i * EPOCH_SEC) * fs)
+            if a < 0 or a + spe > len(data):
+                return None
+            return data[a:a + spe]
+
+        example = seg(idx[len(idx) // 2])
+        pick = rng.choice(idx, size=min(max_epochs, len(idx)), replace=False)
+        segs = [s for s in (seg(i) for i in pick) if s is not None]
+        if example is None or not segs:
+            continue
+        f, p = welch(np.vstack(segs), fs=fs, nperseg=int(4 * fs), axis=-1)
+        keep = (f >= 0.5) & (f <= 30)
+        out[code] = {
+            "trace": example, "fs": fs,
+            "freqs": f[keep], "psd": p.mean(axis=0)[keep],
+        }
+    return out
+
+
+def synthetic_eeg_features(night: Night, seed=0):
+    from scipy.signal import welch
+    rng = np.random.default_rng(seed + len(night.hyp))
+    fs = 100.0
+    t = np.arange(0, EPOCH_SEC, 1 / fs)
+
+    def pink(n):
+        x = np.fft.rfft(rng.standard_normal(n))
+        f = np.fft.rfftfreq(n, 1 / fs)
+        f[0] = 1
+        return np.fft.irfft(x / np.sqrt(f), n)
+
+    def osc(freq, amp, jitter=0.15):
+        ph = np.cumsum(2 * np.pi * freq * (1 + jitter * pink(len(t)) / 4) / fs)
+        return amp * np.sin(ph)
+
+    def make(code):
+        base = pink(len(t)) * 8
+        if code == 0:
+            return base + osc(10, 18) + rng.standard_normal(len(t)) * 6
+        if code == 1:
+            return base + osc(6, 14) + osc(10, 5)
+        if code == 2:
+            sig = base + osc(5, 12)
+            for c in rng.uniform(2, 28, 3):            # spindles
+                env = np.exp(-((t - c) ** 2) / 0.12)
+                sig += env * 28 * np.sin(2 * np.pi * 13 * t)
+            c = rng.uniform(5, 25)                     # K-complex
+            sig += -70 * np.exp(-((t - c) ** 2) / 0.05) + 45 * np.exp(-((t - c - .45) ** 2) / 0.08)
+            return sig
+        if code == 3:
+            return base * 1.4 + osc(1.2, 60, .3) + osc(0.8, 30, .3)
+        if code == 4:
+            saw = 18 * (2 * ((t * 3) % 1) - 1) * (rng.random() > .3)
+            return base + osc(6, 12) + saw * np.exp(-((t - 15) ** 2) / 40)
+        return base
+
+    out = {}
+    for code in CLINICAL_LABELS:
+        traces = [make(code) for _ in range(12)]
+        f, p = welch(np.vstack(traces), fs=fs, nperseg=int(4 * fs), axis=-1)
+        keep = (f >= 0.5) & (f <= 30)
+        out[code] = {"trace": traces[0], "fs": fs,
+                     "freqs": f[keep], "psd": p.mean(axis=0)[keep]}
+    return out
+
+
+# --------------------------------------------------------------------------
+# Demo data
+# --------------------------------------------------------------------------
+
+def _synthetic_hypnogram(rng, quality=1.0):
+    """Generate a plausible night: ~4-6 NREM/REM cycles with deep sleep
+    front-loaded and REM back-loaded."""
+    ep = []
+    ep += [0] * int(rng.integers(20, 50))          # in bed, awake
+    n_cycles = int(rng.integers(4, 7))
+    for c in range(n_cycles):
+        frac = c / max(n_cycles - 1, 1)
+        ep += [1] * int(rng.integers(4, 12))
+        ep += [2] * int(rng.integers(50, 80))
+        deep = int(max(0, rng.normal(62 * (1 - frac) ** 1.4 + 4, 8) * quality))
+        ep += [3] * deep
+        ep += [2] * int(rng.integers(20, 40))
+        rem = int(max(6, rng.normal(18 + 40 * frac, 6)))
+        ep += [4] * rem
+        n_wake = int(rng.poisson(2.2 / quality))
+        for _ in range(n_wake):
+            pos = int(rng.integers(len(ep) - 60, len(ep)))
+            ep[pos:pos] = [0] * int(rng.integers(1, 6 if quality > .8 else 14))
+    ep += [1] * 3 + [0] * int(rng.integers(10, 30))
+    # Sprinkle N1 transitions
+    hyp = np.array(ep)
+    flips = rng.random(len(hyp)) < 0.02
+    hyp[flips & (hyp == 2)] = 1
+    return hyp
+
+
+def demo_nights(n=7, seed=7) -> list[Night]:
+    rng = np.random.default_rng(seed)
+    today = dt.date(2026, 12, 6)
+    nights = []
+    for k in range(n):
+        d = today - dt.timedelta(days=n - k)
+        quality = float(rng.choice([0.7, 0.9, 1.0, 1.1, 1.2]))
+        hyp = _synthetic_hypnogram(rng, quality)
+        bed_h = float(rng.normal(23.0, 0.6))
+        start = dt.datetime.combine(d, dt.time(0)) + dt.timedelta(hours=bed_h - 0.4)
+        key = f"Demo night {k + 1}"
+        night = Night(key=key, label=key, start=start, hyp=hyp, demo=True)
+        night.metrics = compute_metrics(night)
+        night.label = night.metrics["wake_time"].strftime("%a, %b %d")
+        nights.append(night)
+    return nights
