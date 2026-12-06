@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import itertools
 
@@ -154,7 +155,7 @@ div[data-testid="stButtonGroup"] button[aria-checked="true"] {{
 .o-rings {{ display:flex; gap: 18px; justify-content: center; flex-wrap: wrap; }}
 .o-ring {{ text-align:center; padding: 22px 18px 18px; flex: 1 1 220px; max-width: 320px; cursor: default; }}
 .o-ring svg {{ overflow: visible; }}
-.o-ring .arc {{ transition: stroke-dashoffset 1.6s cubic-bezier(.2,.8,.2,1); filter: drop-shadow(0 0 8px rgba(185,204,255,.35)); }}
+.o-ring .arc {{ filter: drop-shadow(0 0 8px rgba(185,204,255,.35)); }}
 .o-ring:hover .arc {{ filter: drop-shadow(0 0 14px rgba(185,204,255,.7)); }}
 .o-ring .val {{ font-size: 2.6rem; font-weight: 700; fill: var(--text); letter-spacing:-.03em; }}
 .o-ring .unit {{ font-size: .8rem; fill: var(--muted); font-weight:600; }}
@@ -264,7 +265,13 @@ def ring_svg(value: float, display: str, unit: str = "", size: int = 168,
     frac = max(0.0, min(1.0, value / 100))
     off = c * (1 - frac)
     cx = size / 2
+    # The keyframes are named after the target, so when a new night changes the
+    # ring's value the animation name changes too and the browser replays it.
+    # (An SVG <animate> tag only plays once per page load and then stays stuck
+    # on the first night's value.)
+    anim = "ring" + hashlib.md5(f"{size}-{c:.2f}-{off:.2f}".encode()).hexdigest()[:10]
     return f"""
+    <style>@keyframes {anim} {{ from {{ stroke-dashoffset: {c:.2f}; }} to {{ stroke-dashoffset: {off:.2f}; }} }}</style>
     <svg width="{size}" height="{size}" viewBox="0 0 {size} {size}">
       <defs>
         <linearGradient id="g{uid}" x1="0" y1="0" x2="1" y2="1">
@@ -276,10 +283,8 @@ def ring_svg(value: float, display: str, unit: str = "", size: int = 168,
       <circle class="arc" cx="{cx}" cy="{cx}" r="{r}" fill="none" stroke="url(#g{uid})"
         stroke-width="{stroke}" stroke-linecap="round"
         stroke-dasharray="{c:.2f}" stroke-dashoffset="{off:.2f}"
-        transform="rotate(-90 {cx} {cx})">
-        <animate attributeName="stroke-dashoffset" from="{c:.2f}" to="{off:.2f}" dur="1.6s"
-          calcMode="spline" keySplines="0.2 0.8 0.2 1" keyTimes="0;1" fill="freeze"/>
-      </circle>
+        style="animation: {anim} 1.6s cubic-bezier(.2,.8,.2,1) both"
+        transform="rotate(-90 {cx} {cx})"/>
       <text x="50%" y="{cx + 10}" text-anchor="middle" class="val">{html.escape(display)}</text>
       <text x="50%" y="{cx + 32}" text-anchor="middle" class="unit">{html.escape(unit)}</text>
     </svg>"""
