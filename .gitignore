@@ -4,5 +4,3 @@ __pycache__/
 venv/
 subjects.json
 data/
-sleep-edf-database-expanded-1.0.0/
-*.edf

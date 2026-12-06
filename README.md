@@ -14,28 +14,13 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-On first launch the app downloads the hypnograms of the first 10 Sleep-EDF subjects
-(20 nights, a few KB each) from PhysioNet, so it opens with real data. Each night's EEG
-recording (about 50 MB) is downloaded the first time you open it on the **Brain waves** tab.
-If there's no internet connection, the app falls back to **demo mode** with seven synthetic nights.
+The Sleep-EDF data ships with the repository, so the app opens with real recordings
+straight away, with no download step. The `sleep-edf-database-expanded-1.0.0/sleep-cassette/`
+folder holds the first 10 subjects of the Sleep-EDF Expanded cassette study (20 nights):
+each night's hypnogram and its full PSG recording (about 50 MB, used by the **Brain waves** tab).
 
-## Use the real data
-
-1. Download the Sleep-EDF Expanded database from PhysioNet (link above, under *Files*).
-   For a quick start, the first 10 subjects (20 nights, about 1 GB) are enough:
-
-   ```bash
-   mkdir -p sleep-edf-database-expanded-1.0.0/sleep-cassette && cd $_
-   base=https://physionet-open.s3.amazonaws.com/sleep-edfx/1.0.0/sleep-cassette
-   for f in $(curl -sL https://physionet.org/files/sleep-edfx/1.0.0/sleep-cassette/ \
-              | grep -oE 'SC40[0-9]{2}[A-Z0-9]{2}-(PSG|Hypnogram)\.edf' | sort -u); do
-     curl -sfL -o "$f" "$base/$f"
-   done
-   ```
-
-2. Unzip it into this project folder (so `sleep-edf-database-expanded-1.0.0/sleep-cassette` exists),
-   **or** set `SLEEP_EDF_DIR=/path/to/sleep-cassette`, **or** paste the folder path into the sidebar.
-3. You can also upload your own nights on the **Your data** tab (see below).
+To use a different Sleep-EDF folder, set `SLEEP_EDF_DIR=/path/to/sleep-cassette` or paste the
+folder path into the sidebar. You can also upload your own nights on the **Your data** tab.
 
 ## Upload your own nights
 
@@ -66,6 +51,7 @@ any dataset night or the average. They're saved in `data/custom_subjects/` (not 
 
 - `app.py`: Streamlit interface
 - `ui.py`: theme (CSS) and HTML components such as rings, contributor bars and tiles
-- `sleep_core.py`: hypnogram building, metrics, scoring, EEG features and demo data
+- `sleep_core.py`: hypnogram building, metrics, scoring and EEG features
+- `sleep-edf-database-expanded-1.0.0/`: the bundled Sleep-EDF recordings
 - `analysis.py`: original analysis helpers (file validation, loading, metrics)
 - `main.py`: original stand-alone matplotlib analysis script

@@ -1,9 +1,8 @@
 """
 Data loading, sleep metrics and scoring for the dashboard.
 
-Works with Sleep-EDF (PSG + Hypnogram .edf pairs). When no dataset is
-available, `demo_nights()` produces realistic synthetic nights so the
-interface can still be explored.
+Works with Sleep-EDF (PSG + Hypnogram .edf pairs). The first 10 subjects
+(20 nights) ship with the repository in sleep-edf-database-expanded-1.0.0/.
 """
 
 from __future__ import annotations
@@ -48,7 +47,6 @@ class Night:
     hyp: np.ndarray               # stage code per 30 s epoch (0..4)
     psg_path: str | None = None
     hyp_path: str | None = None
-    demo: bool = False
     subject: str | None = None    # e.g. "00" for SC4001
     night_no: int | None = None   # 1 or 2 in Sleep-EDF cassette
     nick: str | None = None       # short name for the user's own uploads
@@ -284,9 +282,8 @@ def template_csv(night):
 def discover_subjects(folder: str) -> dict:
     """Return {subject: {"psg": path, "hyp": path}} for a Sleep-EDF folder.
 
-    A night only needs its hypnogram to be listed; the PSG path is filled in
-    with the standard Sleep-EDF name even if that file hasn't been downloaded
-    yet (it is fetched on demand for the EEG views)."""
+    The PSG path is filled in with the standard Sleep-EDF name if no matching
+    PSG file is found."""
     subjects = {}
     if not folder or not os.path.isdir(folder):
         return subjects
@@ -302,54 +299,6 @@ def discover_subjects(folder: str) -> dict:
             "hyp": os.path.join(folder, hyp),
         }
     return subjects
-
-
-# --------------------------------------------------------------------------
-# Download from PhysioNet (the dataset is too large to keep in git)
-# --------------------------------------------------------------------------
-
-PHYSIONET_INDEX = "https://physionet.org/files/sleep-edfx/1.0.0/sleep-cassette/"
-PHYSIONET_FILES = "https://physionet-open.s3.amazonaws.com/sleep-edfx/1.0.0/sleep-cassette/"
-
-
-def _download(url, dest):
-    """Download to a temporary name first so a failed transfer never leaves
-    a half-written file behind."""
-    import urllib.request
-    tmp = dest + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "sleep-dashboard"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        while chunk := r.read(1 << 20):
-            f.write(chunk)
-    os.replace(tmp, dest)
-
-
-def fetch_hypnograms(folder, n_subjects=10):
-    """Download the hypnograms (a few KB each) of the first Sleep-EDF
-    cassette subjects. Returns the number of files now present."""
-    import urllib.request
-    os.makedirs(folder, exist_ok=True)
-    req = urllib.request.Request(PHYSIONET_INDEX, headers={"User-Agent": "sleep-dashboard"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        listing = r.read().decode("utf-8", errors="ignore")
-    wanted = {f"{i:02d}" for i in range(n_subjects)}
-    names = sorted({f for f in re.findall(r"SC4\d{3}[A-Z0-9]{2}-Hypnogram\.edf", listing)
-                    if f[3:5] in wanted})
-    for name in names:
-        dest = os.path.join(folder, name)
-        if not (os.path.exists(dest) and os.path.getsize(dest)):
-            _download(PHYSIONET_FILES + name, dest)
-    return len(names)
-
-
-def ensure_psg(night):
-    """Make sure the night's PSG recording is on disk, downloading it from
-    PhysioNet if needed (about 50 MB)."""
-    path = night.psg_path
-    if not path or night.mine or (os.path.exists(path) and os.path.getsize(path)):
-        return path
-    _download(PHYSIONET_FILES + os.path.basename(path), path)
-    return path
 
 
 # --------------------------------------------------------------------------
@@ -553,8 +502,8 @@ def epoch_trace(signal, i):
 
 def eeg_features(night: Night, signal=None, max_epochs=60, seed=0):
     """Return example 30 s EEG trace and average PSD for each stage."""
-    if night.demo or not night.psg_path:
-        return synthetic_eeg_features(night, seed=seed)
+    if not night.psg_path:
+        return {}
 
     from scipy.signal import welch
     if signal is None:
@@ -587,109 +536,3 @@ def eeg_features(night: Night, signal=None, max_epochs=60, seed=0):
             "freqs": f[keep], "psd": p.mean(axis=0)[keep],
         }
     return out
-
-
-def synthetic_trace(code, seed=0):
-    """One synthetic 30 s EEG epoch for a stage (demo mode)."""
-    return _synthetic_maker(np.random.default_rng(seed))(code)
-
-
-def synthetic_eeg_features(night: Night, seed=0):
-    from scipy.signal import welch
-    make = _synthetic_maker(np.random.default_rng(seed + len(night.hyp)))
-    fs = 100.0
-    out = {}
-    for code in CLINICAL_LABELS:
-        traces = [make(code) for _ in range(12)]
-        f, p = welch(np.vstack(traces), fs=fs, nperseg=int(4 * fs), axis=-1)
-        keep = (f >= 0.5) & (f <= 30)
-        out[code] = {"trace": traces[0], "fs": fs,
-                     "freqs": f[keep], "psd": p.mean(axis=0)[keep]}
-    return out
-
-
-def _synthetic_maker(rng):
-    fs = 100.0
-    t = np.arange(0, EPOCH_SEC, 1 / fs)
-
-    def pink(n):
-        x = np.fft.rfft(rng.standard_normal(n))
-        f = np.fft.rfftfreq(n, 1 / fs)
-        f[0] = 1
-        return np.fft.irfft(x / np.sqrt(f), n)
-
-    def osc(freq, amp, jitter=0.15):
-        ph = np.cumsum(2 * np.pi * freq * (1 + jitter * pink(len(t)) / 4) / fs)
-        return amp * np.sin(ph)
-
-    def make(code):
-        base = pink(len(t)) * 8
-        if code == 0:
-            return base + osc(10, 18) + rng.standard_normal(len(t)) * 6
-        if code == 1:
-            return base + osc(6, 14) + osc(10, 5)
-        if code == 2:
-            sig = base + osc(5, 12)
-            for c in rng.uniform(2, 28, 3):            # spindles
-                env = np.exp(-((t - c) ** 2) / 0.12)
-                sig += env * 28 * np.sin(2 * np.pi * 13 * t)
-            c = rng.uniform(5, 25)                     # K-complex
-            sig += -70 * np.exp(-((t - c) ** 2) / 0.05) + 45 * np.exp(-((t - c - .45) ** 2) / 0.08)
-            return sig
-        if code == 3:
-            return base * 1.4 + osc(1.2, 60, .3) + osc(0.8, 30, .3)
-        if code == 4:
-            saw = 18 * (2 * ((t * 3) % 1) - 1) * (rng.random() > .3)
-            return base + osc(6, 12) + saw * np.exp(-((t - 15) ** 2) / 40)
-        return base
-
-    return make
-
-
-# --------------------------------------------------------------------------
-# Demo data
-# --------------------------------------------------------------------------
-
-def _synthetic_hypnogram(rng, quality=1.0):
-    """Generate a plausible night: ~4-6 NREM/REM cycles with deep sleep
-    front-loaded and REM back-loaded."""
-    ep = []
-    ep += [0] * int(rng.integers(20, 50))          # in bed, awake
-    n_cycles = int(rng.integers(4, 7))
-    for c in range(n_cycles):
-        frac = c / max(n_cycles - 1, 1)
-        ep += [1] * int(rng.integers(4, 12))
-        ep += [2] * int(rng.integers(50, 80))
-        deep = int(max(0, rng.normal(62 * (1 - frac) ** 1.4 + 4, 8) * quality))
-        ep += [3] * deep
-        ep += [2] * int(rng.integers(20, 40))
-        rem = int(max(6, rng.normal(18 + 40 * frac, 6)))
-        ep += [4] * rem
-        n_wake = int(rng.poisson(2.2 / quality))
-        for _ in range(n_wake):
-            pos = int(rng.integers(len(ep) - 60, len(ep)))
-            ep[pos:pos] = [0] * int(rng.integers(1, 6 if quality > .8 else 14))
-    ep += [1] * 3 + [0] * int(rng.integers(10, 30))
-    # Sprinkle N1 transitions
-    hyp = np.array(ep)
-    flips = rng.random(len(hyp)) < 0.02
-    hyp[flips & (hyp == 2)] = 1
-    return hyp
-
-
-def demo_nights(n=7, seed=7) -> list[Night]:
-    rng = np.random.default_rng(seed)
-    today = dt.date(2026, 12, 6)
-    nights = []
-    for k in range(n):
-        d = today - dt.timedelta(days=n - k)
-        quality = float(rng.choice([0.7, 0.9, 1.0, 1.1, 1.2]))
-        hyp = _synthetic_hypnogram(rng, quality)
-        bed_h = float(rng.normal(23.0, 0.6))
-        start = dt.datetime.combine(d, dt.time(0)) + dt.timedelta(hours=bed_h - 0.4)
-        key = f"Demo night {k + 1}"
-        night = Night(key=key, label=key, start=start, hyp=hyp, demo=True)
-        night.metrics = compute_metrics(night)
-        night.label = night.metrics["wake_time"].strftime("%a, %b %d")
-        nights.append(night)
-    return nights

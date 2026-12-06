@@ -18,10 +18,10 @@ _trapz = getattr(np, "trapezoid", None) or np.trapz
 
 import ui
 from sleep_core import (BANDS, CLINICAL_LABELS, CODE_TO_GROUP, EPOCH_SEC,
-                        clock, demo_nights, discover_subjects, eeg_features,
-                        YOU, ensure_psg, epoch_trace, fetch_hypnograms,
+                        clock, discover_subjects, eeg_features,
+                        YOU, epoch_trace,
                         load_eeg_signal, load_night_from_hypnogram,
-                        load_uploaded_night, rating, segments, synthetic_trace,
+                        load_uploaded_night, rating, segments,
                         template_csv)
 
 USER_NAME = "Sarah"
@@ -120,30 +120,13 @@ def cached_upload(key, entry_json, mtime):
     return load_uploaded_night(key, json.loads(entry_json))
 
 
-@st.cache_data(show_spinner=False)
-def cached_demo():
-    return demo_nights()
-
-
-@st.cache_resource(show_spinner=False)
-def download_real_data(folder):
-    """First launch without the dataset: fetch the hypnograms from PhysioNet."""
-    try:
-        return fetch_hypnograms(folder)
-    except Exception as e:
-        return str(e)
-
-
 @st.cache_resource(show_spinner=False, max_entries=2)
 def cached_signal(_night, key):
-    ensure_psg(_night)
     return load_eeg_signal(_night)
 
 
 @st.cache_data(show_spinner=False)
 def cached_eeg(_night, key):
-    if _night.demo:
-        return eeg_features(_night)
     return eeg_features(_night, signal=cached_signal(_night, key))
 
 
@@ -153,12 +136,6 @@ def cached_eeg(_night, key):
 
 with st.sidebar:
     st.markdown("### 🌙 Data")
-    if not discover_subjects(DATA_DIR) and not any(
-            f and discover_subjects(f) for f in DEFAULT_FOLDERS if f != DATA_DIR):
-        with st.spinner("Downloading Sleep-EDF hypnograms from PhysioNet…"):
-            result = download_real_data(DATA_DIR)
-        if isinstance(result, str):
-            st.warning(f"Couldn't download the Sleep-EDF data ({result}). Showing demo nights.")
     guess = next((f for f in DEFAULT_FOLDERS if f and discover_subjects(f)), "")
     folder = st.text_input("Sleep-EDF folder", value=guess,
                            help="Folder containing *-PSG.edf and *-Hypnogram.edf files. "
@@ -166,10 +143,8 @@ with st.sidebar:
     subjects = discover_subjects(folder)
     uploads = load_uploads()
 
-    use_demo = st.toggle("Use demo nights", value=not subjects,
-                         help="Synthetic nights so you can explore the interface without the dataset.")
     if not subjects:
-        st.caption("No PSG/Hypnogram pairs found — showing demo data.")
+        st.caption("No PSG/Hypnogram pairs found in this folder.")
     else:
         st.caption(f"Found **{len(subjects)}** recording(s).")
     st.caption("To add your own nights, open the **Your data** tab.")
@@ -192,19 +167,19 @@ for key in sorted(uploads, key=lambda k: uploads[k].get("added", ""), reverse=Tr
     except Exception:
         failed.append(uploads[key]["name"])
 my_count = len(nights)
-if use_demo or not subjects:
-    nights += cached_demo()
-else:
-    with st.spinner("Reading hypnograms…"):
-        for key in sorted(subjects):
-            try:
-                nights.append(cached_night(key, subjects[key]["psg"], subjects[key]["hyp"]))
-            except Exception:
-                failed.append(key)
-    if len(nights) == my_count:
-        nights += cached_demo()
+with st.spinner("Reading hypnograms…"):
+    for key in sorted(subjects):
+        try:
+            nights.append(cached_night(key, subjects[key]["psg"], subjects[key]["hyp"]))
+        except Exception:
+            failed.append(key)
 if failed:
     st.sidebar.warning(f"Skipped unreadable: {', '.join(failed)}")
+if not nights:
+    st.error("No sleep recordings found. The Sleep-EDF data should be in "
+             "`sleep-edf-database-expanded-1.0.0/sleep-cassette/` (it ships with the "
+             "repository), or point the sidebar at another Sleep-EDF folder.")
+    st.stop()
 
 by_key = {n.key: n for n in nights}
 keys = [n.key for n in nights]
@@ -236,10 +211,6 @@ c_prev.button("←", on_click=step, args=(-1,), width="stretch", help="Previous 
 c_sel.selectbox("Night", keys, key="night", format_func=lambda k: by_key[k].label,
                 label_visibility="collapsed")
 c_next.button("→", on_click=step, args=(1,), width="stretch", help="Next night")
-
-if night.demo:
-    ui.banner("✨ <b>Demo mode</b> — these nights are synthetic. Point the sidebar at a "
-              "Sleep-EDF folder (or upload a PSG + Hypnogram) to see real recordings.")
 
 
 # --------------------------------------------------------------------------
@@ -509,24 +480,21 @@ with tab_brain:
     ui.note("The EEG records tiny voltages from the brain through electrodes on the forehead "
             "(Fpz) and the top of the head (Cz). Sleep experts read its rhythm and size to tell "
             "the stages apart, and this page shows what they look at.")
-    load_eeg = night.demo or st.session_state.get(f"eeg_{night.key}", False)
+    load_eeg = st.session_state.get(f"eeg_{night.key}", False)
     if night.mine and not night.psg_path:
         load_eeg = False
         st.info("This is one of your uploaded nights with sleep stages only. To see its brain "
                 "waves, re-upload it on the **Your data** tab together with the raw recording "
                 "(PSG .edf).")
     elif not load_eeg:
-        st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds"
-                + ("." if os.path.exists(night.psg_path or "") else
-                   " (the first time, it also downloads about 50 MB from PhysioNet)."))
+        st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds.")
         if st.button("Load EEG for this night", type="primary"):
             st.session_state[f"eeg_{night.key}"] = True
             st.rerun()
     else:
-        with st.spinner("Downloading and reading EEG…" if not night.demo
-                        and not os.path.exists(night.psg_path or "") else "Reading EEG and computing spectra…"):
+        with st.spinner("Reading EEG and computing spectra…"):
             try:
-                feats = cached_eeg(night, night.key + ("demo" if night.demo else ""))
+                feats = cached_eeg(night, night.key)
             except Exception as e:
                 feats = {}
                 st.error(f"Could not read EEG: {e}")
@@ -648,11 +616,8 @@ with tab_brain:
                              format_func=lambda i: f"{clock(night.epoch_time(i))} · "
                                                    f"{CLINICAL_LABELS[int(night.hyp[i])]}")
             code = int(night.hyp[ep])
-            if night.demo:
-                seg, fs = synthetic_trace(code, seed=ep), 100.0
-            else:
-                sig = cached_signal(night, night.key)
-                seg, fs = epoch_trace(sig, ep), sig[1]
+            sig = cached_signal(night, night.key)
+            seg, fs = epoch_trace(sig, ep), sig[1]
             if seg is None:
                 st.caption("No EEG was recorded at that moment.")
             else:
@@ -756,13 +721,13 @@ with tab_trends:
     sc = go.Figure()
     groups_by_subj = {}
     for n in shown:
-        groups_by_subj.setdefault(n.subject or "Demo", []).append(n)
+        groups_by_subj.setdefault(n.subject or "Other", []).append(n)
     palette = ["#B9CCFF", "#C9A2FF", "#9EE6CF", "#F4B998", "#8FB6FF", "#F0A2C8",
                "#E9E6F2", "#6FC3F0", "#FFD98A", "#A98BFF"]
     for i, (sid, ns) in enumerate(sorted(groups_by_subj.items())):
         sc.add_trace(go.Scatter(
             x=[n.metrics["tst"] / 60 for n in ns], y=[n.metrics["minutes"]["Deep"] for n in ns],
-            mode="markers", name=subject_name(sid) if sid != "Demo" else "Demo nights",
+            mode="markers", name=subject_name(sid) if sid != "Other" else "Other nights",
             marker=dict(size=13, color=palette[i % len(palette)], line=dict(color=ui.BG, width=1.5)),
             customdata=[[n.label, n.metrics["score"]] for n in ns],
             hovertemplate="<b>%{customdata[0]}</b><br>%{x:.1f} h asleep · %{y:.0f} min deep"
