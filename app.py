@@ -5,8 +5,10 @@ built on top of the Sleep-EDF analysis in analysis.py.
 Run with:   streamlit run app.py
 """
 
+import datetime as dt
 import json
 import os
+import re
 
 import numpy as np
 import plotly.graph_objects as go
@@ -15,12 +17,12 @@ import streamlit as st
 _trapz = getattr(np, "trapezoid", None) or np.trapz
 
 import ui
-from analysis import validate_files
 from sleep_core import (BANDS, CLINICAL_LABELS, CODE_TO_GROUP, EPOCH_SEC,
                         clock, demo_nights, discover_subjects, eeg_features,
-                        ensure_psg, epoch_trace, fetch_hypnograms,
-                        load_eeg_signal, load_night_from_hypnogram, rating,
-                        segments, synthetic_trace)
+                        YOU, ensure_psg, epoch_trace, fetch_hypnograms,
+                        load_eeg_signal, load_night_from_hypnogram,
+                        load_uploaded_night, rating, segments, synthetic_trace,
+                        template_csv)
 
 USER_NAME = "Sarah"
 
@@ -42,14 +44,26 @@ DEFAULT_FOLDERS = [
 ]
 
 
-def load_custom_subjects():
+def load_uploads():
+    """The user's own nights: {key: {"name", "hyp", "psg", "start"}}."""
     if not os.path.exists(SUBJECT_DB):
         return {}
     try:
         with open(SUBJECT_DB) as f:
-            return json.load(f)
+            db = json.load(f)
     except (OSError, json.JSONDecodeError):
         return {}
+    return {k: {"name": v.get("name", k), **v} for k, v in db.items()
+            if os.path.exists(v.get("hyp", ""))}
+
+
+def save_uploads(db):
+    with open(SUBJECT_DB, "w") as f:
+        json.dump(db, f, indent=2)
+
+
+def subject_name(s):
+    return "You" if s == YOU else f"Subject {s}"
 
 
 # --------------------------------------------------------------------------
@@ -102,6 +116,11 @@ def cached_night(key, psg, hyp):
 
 
 @st.cache_data(show_spinner=False)
+def cached_upload(key, entry_json, mtime):
+    return load_uploaded_night(key, json.loads(entry_json))
+
+
+@st.cache_data(show_spinner=False)
 def cached_demo():
     return demo_nights()
 
@@ -145,8 +164,7 @@ with st.sidebar:
                            help="Folder containing *-PSG.edf and *-Hypnogram.edf files. "
                                 "You can also set the SLEEP_EDF_DIR environment variable.")
     subjects = discover_subjects(folder)
-    subjects.update({k: v for k, v in load_custom_subjects().items()
-                     if os.path.exists(v.get("hyp", ""))})
+    uploads = load_uploads()
 
     use_demo = st.toggle("Use demo nights", value=not subjects,
                          help="Synthetic nights so you can explore the interface without the dataset.")
@@ -154,31 +172,7 @@ with st.sidebar:
         st.caption("No PSG/Hypnogram pairs found — showing demo data.")
     else:
         st.caption(f"Found **{len(subjects)}** recording(s).")
-
-    with st.expander("➕ Add a night"):
-        name = st.text_input("Subject name")
-        up_psg = st.file_uploader("Polysomnography (PSG) .edf", type=["edf"], key="upload_psg")
-        up_hyp = st.file_uploader("Hypnogram .edf", type=["edf"], key="upload_hyp")
-        if st.button("Add night", type="primary", width="stretch"):
-            if not (name and up_psg and up_hyp):
-                st.warning("Add a name and both files.")
-            else:
-                os.makedirs(UPLOAD_DIR, exist_ok=True)
-                psg_path = os.path.join(UPLOAD_DIR, f"{name}-PSG.edf")
-                hyp_path = os.path.join(UPLOAD_DIR, f"{name}-Hypnogram.edf")
-                with open(psg_path, "wb") as f:
-                    f.write(up_psg.getbuffer())
-                with open(hyp_path, "wb") as f:
-                    f.write(up_hyp.getbuffer())
-                if not validate_files(psg_path, hyp_path):
-                    st.error("Those files could not be read as EDF.")
-                else:
-                    db = load_custom_subjects()
-                    db[name] = {"psg": psg_path, "hyp": hyp_path}
-                    with open(SUBJECT_DB, "w") as f:
-                        json.dump(db, f, indent=2)
-                    st.success(f"{name} added.")
-                    st.rerun()
+    st.caption("To add your own nights, open the **Your data** tab.")
 
     st.markdown("---")
     st.caption(
@@ -190,21 +184,27 @@ with st.sidebar:
 # Build the list of nights
 # --------------------------------------------------------------------------
 
-nights = []
+nights, failed = [], []
+for key in sorted(uploads, key=lambda k: uploads[k].get("added", ""), reverse=True):
+    try:
+        nights.append(cached_upload(key, json.dumps(uploads[key], sort_keys=True),
+                                    os.path.getmtime(uploads[key]["hyp"])))
+    except Exception:
+        failed.append(uploads[key]["name"])
+my_count = len(nights)
 if use_demo or not subjects:
-    nights = cached_demo()
+    nights += cached_demo()
 else:
-    failed = []
     with st.spinner("Reading hypnograms…"):
         for key in sorted(subjects):
             try:
                 nights.append(cached_night(key, subjects[key]["psg"], subjects[key]["hyp"]))
             except Exception:
                 failed.append(key)
-    if failed:
-        st.sidebar.warning(f"Skipped unreadable: {', '.join(failed)}")
-    if not nights:
-        nights = cached_demo()
+    if len(nights) == my_count:
+        nights += cached_demo()
+if failed:
+    st.sidebar.warning(f"Skipped unreadable: {', '.join(failed)}")
 
 by_key = {n.key: n for n in nights}
 keys = [n.key for n in nights]
@@ -424,8 +424,8 @@ def average_metrics(ns):
 # Pages
 # --------------------------------------------------------------------------
 
-tab_today, tab_sleep, tab_brain, tab_trends, tab_compare = st.tabs(
-    ["Today", "Sleep", "Brain waves", "Trends", "Compare"])
+tab_today, tab_sleep, tab_brain, tab_trends, tab_compare, tab_mine = st.tabs(
+    ["Today", "Sleep", "Brain waves", "Trends", "Compare", "Your data"])
 
 # ---------------------------- Today ---------------------------------------
 with tab_today:
@@ -510,7 +510,12 @@ with tab_brain:
             "(Fpz) and the top of the head (Cz). Sleep experts read its rhythm and size to tell "
             "the stages apart, and this page shows what they look at.")
     load_eeg = night.demo or st.session_state.get(f"eeg_{night.key}", False)
-    if not load_eeg:
+    if night.mine and not night.psg_path:
+        load_eeg = False
+        st.info("This is one of your uploaded nights with sleep stages only. To see its brain "
+                "waves, re-upload it on the **Your data** tab together with the raw recording "
+                "(PSG .edf).")
+    elif not load_eeg:
         st.info("Loading the raw EEG reads the full overnight recording and takes a few seconds"
                 + ("." if os.path.exists(night.psg_path or "") else
                    " (the first time, it also downloads about 50 MB from PhysioNet)."))
@@ -668,11 +673,11 @@ with tab_trends:
     ui.header("Trends", f"{len(nights)} nights", "Click any bar to open that night")
     st.write("")
 
-    subj_ids = sorted({n.subject for n in nights if n.subject is not None})
+    subj_ids = sorted({n.subject for n in nights if n.subject is not None}, key=lambda x: (x != YOU, x))
     shown = nights
     if len(subj_ids) > 1:
         chosen = st.multiselect("Subjects", subj_ids, default=subj_ids, key="trend_subjects",
-                                format_func=lambda s: f"Subject {s}",
+                                format_func=subject_name,
                                 help="Pick which people's nights to include.")
         shown = [n for n in nights if n.subject is None or n.subject in chosen] or nights
 
@@ -757,7 +762,7 @@ with tab_trends:
     for i, (sid, ns) in enumerate(sorted(groups_by_subj.items())):
         sc.add_trace(go.Scatter(
             x=[n.metrics["tst"] / 60 for n in ns], y=[n.metrics["minutes"]["Deep"] for n in ns],
-            mode="markers", name=f"Subject {sid}" if sid != "Demo" else "Demo nights",
+            mode="markers", name=subject_name(sid) if sid != "Demo" else "Demo nights",
             marker=dict(size=13, color=palette[i % len(palette)], line=dict(color=ui.BG, width=1.5)),
             customdata=[[n.label, n.metrics["score"]] for n in ns],
             hovertemplate="<b>%{customdata[0]}</b><br>%{x:.1f} h asleep · %{y:.0f} min deep"
@@ -777,12 +782,15 @@ with tab_compare:
     if len(nights) < 2:
         st.caption("Add another night to compare.")
     else:
+        if not my_count:
+            ui.note("Want to see how <b>your</b> sleep stacks up? Upload a night on the "
+                    "<b>Your data</b> tab and it will appear here as Night A.")
         cmp_mode = st.segmented_control("Compare with", ["Another night", "Average of all nights"],
                                         default="Another night", label_visibility="collapsed",
                                         key="cmp_mode") or "Another night"
         ca, cb = st.columns(2)
         k1 = ca.selectbox("Night A", keys, index=keys.index(night.key),
-                          format_func=lambda k: by_key[k].label, key="cmp_a")
+                          format_func=lambda k: by_key[k].label, key=f"cmp_a_{night.key}")
         A = by_key[k1]
         if cmp_mode == "Another night":
             sibling = next((n.key for n in nights if n.subject is not None and n.subject == A.subject
@@ -904,3 +912,108 @@ with tab_compare:
                 f"The original project's simpler quality score for night A is "
                 f"**{A.metrics['classic_score']}/100**: it starts at 100 and subtracts penalties for "
                 "under 7 h of sleep, more than 5 awakenings and more than 30 minutes awake.")
+
+# ---------------------------- Your data -----------------------------------
+with tab_mine:
+    ui.header("Your data", "Add your own nights",
+              "Upload a night of sleep, then compare it with any other night or the dataset average")
+    st.write("")
+    ui.note("Most sleep trackers and apps can export your sleep stages. Any of these work:<br>"
+            "• <b>CSV with start and end times</b> for each stage, the layout most tracker and "
+            "Apple Health exports use<br>"
+            "• <b>CSV with a time and a stage on each row</b>, for example one row every 30 seconds<br>"
+            "• <b>A plain list</b> with one stage per line, every 30 seconds<br>"
+            "• <b>A hypnogram .edf</b> from a sleep lab, in the same format as the Sleep-EDF files<br>"
+            "Stages can be called Wake/Awake, N1, N2, N3 and REM, or Light/Core, Deep and REM.")
+
+    sample = next((n for n in nights if not n.mine), None)
+    if sample is not None:
+        st.download_button("Download a sample file", template_csv(sample), "sample-night.csv",
+                           "text/csv", help="A real night in the CSV layout, to use as a template.")
+
+    with st.form("upload_form", clear_on_submit=True, border=False):
+        ui.section("Upload a night")
+        name = st.text_input("Name this night", placeholder="e.g. Saturday, After workout")
+        up_stages = st.file_uploader("Sleep stages", type=["csv", "txt", "tsv", "edf"],
+                                     help="CSV/TXT export from a tracker, or a hypnogram .edf")
+        up_psg = st.file_uploader("Raw recording (optional)", type=["edf"],
+                                  help="A PSG .edf with EEG lets you see this night's brain waves.")
+        ui.note("Only needed if your file has no times: when did you go to bed?")
+        c1, c2 = st.columns(2)
+        bed_date = c1.date_input("Bedtime date", value=dt.date.today() - dt.timedelta(days=1))
+        bed_time = c2.time_input("Bedtime", value=dt.time(23, 0))
+        submitted = st.form_submit_button("Add night", type="primary")
+
+    if submitted:
+        if not up_stages:
+            st.warning("Choose a sleep stages file first.")
+        else:
+            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            key = "you-" + dt.datetime.now().strftime("%Y%m%d%H%M%S%f")
+            ext = os.path.splitext(up_stages.name)[1].lower() or ".csv"
+            hyp_path = os.path.join(UPLOAD_DIR, f"{key}-stages{ext}")
+            with open(hyp_path, "wb") as f:
+                f.write(up_stages.getbuffer())
+            psg_path = ""
+            if up_psg:
+                psg_path = os.path.join(UPLOAD_DIR, f"{key}-PSG.edf")
+                with open(psg_path, "wb") as f:
+                    f.write(up_psg.getbuffer())
+            clean = re.sub(r"\s+", " ", name or "").strip()[:40]
+            entry = {"name": clean or up_stages.name.rsplit(".", 1)[0][:40], "hyp": hyp_path,
+                     "psg": psg_path, "start": dt.datetime.combine(bed_date, bed_time).isoformat(),
+                     "added": dt.datetime.now().isoformat()}
+            problem = None
+            try:
+                load_uploaded_night(key, entry)
+                if psg_path:
+                    import mne
+                    mne.io.read_raw_edf(psg_path, preload=False, verbose="ERROR")
+            except Exception as e:
+                problem = str(e) or e.__class__.__name__
+            if problem:
+                for pth in (hyp_path, psg_path):
+                    if pth and os.path.exists(pth):
+                        os.remove(pth)
+                st.error(f"That file couldn't be read: {problem}")
+            else:
+                db = load_uploads()
+                db[key] = entry
+                save_uploads(db)
+                st.session_state.pending_night = key
+                st.session_state.just_added = key
+                st.rerun()
+
+    mine = [n for n in nights if n.mine]
+    added = st.session_state.pop("just_added", None)
+    if added in by_key:
+        n = by_key[added]
+        st.success(f"Added **{n.label}**. It's now selected at the top of the page. Open the "
+                   "**Compare** tab to see how it stacks up.")
+
+    ui.section("Your nights", f"{len(mine)} uploaded" if mine else "")
+    if not mine:
+        ui.note("You haven't uploaded any nights yet. Once you do, they'll appear here, at the top "
+                "of the night picker and as <b>You</b> on the Trends charts.")
+    else:
+        if len(mine) > 1:
+            ui.note("Tip: on the Compare tab pick two of your own nights to see what changed, or "
+                    "choose <b>Average of all nights</b> to compare with everyone.")
+        for n in mine:
+            mm = n.metrics
+            c_info, c_open, c_del = st.columns([6, 1.3, 1.3], vertical_alignment="center")
+            c_info.markdown(f"**{n.label}**  \n"
+                            f"Score **{mm['score']}** ({rating(mm['score'])}) · {ui.fmt_dur(mm['tst'])} asleep · "
+                            f"{mm['efficiency']:.0f}% efficiency"
+                            + (" · EEG included" if n.psg_path else ""))
+            if c_open.button("Open", key=f"open_{n.key}", width="stretch"):
+                st.session_state.pending_night = n.key
+                st.rerun()
+            if c_del.button("Remove", key=f"del_{n.key}", width="stretch"):
+                db = load_uploads()
+                entry = db.pop(n.key, {})
+                for pth in (entry.get("hyp"), entry.get("psg")):
+                    if pth and os.path.exists(pth) and os.path.dirname(os.path.abspath(pth)) == UPLOAD_DIR:
+                        os.remove(pth)
+                save_uploads(db)
+                st.rerun()

@@ -27,6 +27,8 @@ STAGE_MAP = {
     "Sleep stage R": 4,
 }
 
+YOU = "You"     # subject id given to nights the user uploads
+
 # Consumer-style grouping used throughout the UI
 #   Awake = W, Light = N1 + N2, Deep = N3, REM = R
 GROUPS = ["Awake", "REM", "Light", "Deep"]
@@ -49,11 +51,18 @@ class Night:
     demo: bool = False
     subject: str | None = None    # e.g. "00" for SC4001
     night_no: int | None = None   # 1 or 2 in Sleep-EDF cassette
+    nick: str | None = None       # short name for the user's own uploads
     metrics: dict = field(default_factory=dict)
+
+    @property
+    def mine(self) -> bool:
+        return self.subject == YOU
 
     @property
     def short(self) -> str:
         """Compact label for chart axes."""
+        if self.nick:
+            return self.nick
         if self.subject is not None:
             return f"S{self.subject}·N{self.night_no}"
         return self.label
@@ -128,6 +137,147 @@ def load_night_from_hypnogram(key, psg_path, hyp_path):
 
 
 # --------------------------------------------------------------------------
+# The user's own uploads (hypnogram as EDF or CSV, optional PSG)
+# --------------------------------------------------------------------------
+
+# Stage names used by Sleep-EDF, AASM scoring and common sleep trackers / apps
+STAGE_ALIASES = {
+    "w": 0, "wake": 0, "awake": 0, "sleep stage w": 0, "inbed": 0, "in bed": 0, "0": 0,
+    "n1": 1, "s1": 1, "stage 1": 1, "sleep stage 1": 1, "1": 1,
+    "n2": 2, "s2": 2, "stage 2": 2, "sleep stage 2": 2, "2": 2,
+    "light": 2, "core": 2, "asleep": 2, "asleepcore": 2, "asleepunspecified": 2,
+    "n3": 3, "s3": 3, "s4": 3, "stage 3": 3, "stage 4": 3, "sleep stage 3": 3,
+    "sleep stage 4": 3, "deep": 3, "asleepdeep": 3, "sws": 3, "3": 3, "4": 3,
+    "rem": 4, "r": 4, "sleep stage r": 4, "asleeprem": 4, "5": 4,
+}
+
+
+def parse_stage(value):
+    """Map a stage label to 0=Wake, 1=N1, 2=N2, 3=N3, 4=REM (None if unknown)."""
+    v = str(value).strip().lower()
+    for prefix in ("hkcategoryvaluesleepanalysis", "sleep_stage_", "stage_"):
+        if v.startswith(prefix):
+            v = v[len(prefix):]
+    if v.endswith(".0"):
+        v = v[:-2]
+    return STAGE_ALIASES.get(v)
+
+
+def _find(cols, *names):
+    return next((c for c in cols if c in names), None)
+
+
+def hypnogram_from_table(df, fallback_start, epoch_sec=EPOCH_SEC):
+    """Build a 30 s hypnogram from a table of sleep stages.
+
+    Understands three layouts:
+      * stage segments with start + end times (most tracker exports)
+      * one row per epoch with a time column (each row lasts until the next)
+      * one row per 30 s epoch with no times (starts at `fallback_start`)
+    """
+    import pandas as pd
+
+    df = df.rename(columns=lambda c: str(c).strip().lower().replace("_", " "))
+    cols = list(df.columns)
+    stage_col = _find(cols, "stage", "sleep stage", "sleepstage", "value", "label",
+                      "level", "annotation", "description", "hypnogram")
+    if stage_col is None:
+        if len(cols) == 1:
+            stage_col = cols[0]
+        else:
+            raise ValueError("Couldn't find a stage column. Name it 'stage'.")
+    codes = [parse_stage(v) for v in df[stage_col]]
+    unknown = sum(c is None for c in codes)
+    if unknown > len(codes) / 2:
+        raise ValueError("Most stage labels weren't recognised. Use Wake, N1, N2, N3 and REM "
+                         "(or Awake, Light, Deep and REM).")
+    codes = [0 if c is None else c for c in codes]
+
+    start_col = _find(cols, "start", "start time", "starttime", "startdate", "begin", "from")
+    end_col = _find(cols, "end", "end time", "endtime", "enddate", "stop", "to")
+    time_col = _find(cols, "time", "timestamp", "datetime", "date time", "epoch time", "clock")
+
+    def to_time(series):
+        t = pd.to_datetime(series, errors="coerce")
+        if t.isna().mean() > .5:
+            raise ValueError(f"Couldn't read the times in '{series.name}'.")
+        try:
+            t = t.dt.tz_localize(None)
+        except TypeError:
+            pass
+        return t
+
+    if start_col and end_col:
+        starts, ends = to_time(df[start_col]), to_time(df[end_col])
+    elif time_col or start_col:
+        starts = to_time(df[time_col or start_col])
+        step = starts.diff().dt.total_seconds().median()
+        step = step if step and step > 0 else epoch_sec
+        ends = starts.shift(-1)
+        ends.iloc[-1] = starts.iloc[-1] + pd.Timedelta(seconds=step)
+    else:
+        hyp = np.array(codes, dtype=int)
+        return hyp, fallback_start
+
+    keep = ~(starts.isna() | ends.isna())
+    starts, ends = starts[keep], ends[keep]
+    codes = [c for c, k in zip(codes, keep) if k]
+    order = np.argsort(starts.values)
+    t0 = starts.min()
+    total = int(np.ceil((ends.max() - t0).total_seconds() / epoch_sec))
+    if total <= 0 or total > 7 * 24 * 120:
+        raise ValueError("The times in this file don't look like a single night.")
+    hyp = np.zeros(total, dtype=int)
+    for i in order:
+        a = int((starts.iloc[i] - t0).total_seconds() // epoch_sec)
+        b = max(a + 1, int(round((ends.iloc[i] - t0).total_seconds() / epoch_sec)))
+        hyp[a:b] = codes[i]
+    return hyp, t0.to_pydatetime()
+
+
+def read_stage_table(path):
+    import pandas as pd
+    with open(path, encoding="utf-8-sig", errors="ignore") as f:
+        first = f.readline()
+    sep = next((d for d in (",", "\t", ";", "|") if d in first), None)
+    if sep is None:          # one stage per line
+        header = None if parse_stage(first) is not None else "infer"
+        df = pd.read_csv(path, header=0 if header else None, encoding="utf-8-sig")
+        df.columns = ["stage"]
+        return df
+    return pd.read_csv(path, sep=sep, encoding="utf-8-sig")
+
+
+def load_uploaded_night(key, entry):
+    """entry: {"name", "hyp", "psg" (optional), "start" (ISO, for CSVs without times)}."""
+    hyp_path = entry["hyp"]
+    fallback = dt.datetime.fromisoformat(entry["start"]) if entry.get("start") else None
+    if hyp_path.lower().endswith(".edf"):
+        import mne
+        mne.set_log_level("WARNING")
+        ann = mne.read_annotations(hyp_path)
+        hyp, start = hypnogram_from_annotations(ann, edf_start_time(hyp_path) or fallback)
+    else:
+        hyp, start = hypnogram_from_table(read_stage_table(hyp_path),
+                                          fallback or dt.datetime(2000, 1, 1, 23, 0))
+    psg = entry.get("psg") or None
+    night = Night(key=key, label=key, start=start, hyp=hyp, psg_path=psg, hyp_path=hyp_path,
+                  subject=YOU, nick=f"You·{entry['name']}"[:18])
+    night.metrics = compute_metrics(night)
+    night.label = f"You · {entry['name']} · {night.metrics['wake_time'].strftime('%b %d')}"
+    return night
+
+
+def template_csv(night):
+    """A sample stage file (one row per 30 s epoch) users can copy."""
+    names = {0: "Wake", 1: "N1", 2: "N2", 3: "N3", 4: "REM"}
+    rows = ["time,stage"]
+    for i, c in enumerate(night.hyp):
+        rows.append(f"{night.epoch_time(i):%Y-%m-%d %H:%M:%S},{names[int(c)]}")
+    return "\n".join(rows) + "\n"
+
+
+# --------------------------------------------------------------------------
 # Dataset discovery
 # --------------------------------------------------------------------------
 
@@ -196,7 +346,7 @@ def ensure_psg(night):
     """Make sure the night's PSG recording is on disk, downloading it from
     PhysioNet if needed (about 50 MB)."""
     path = night.psg_path
-    if not path or (os.path.exists(path) and os.path.getsize(path)):
+    if not path or night.mine or (os.path.exists(path) and os.path.getsize(path)):
         return path
     _download(PHYSIONET_FILES + os.path.basename(path), path)
     return path
@@ -380,7 +530,7 @@ def load_eeg_signal(night: Night, channel="EEG Fpz-Cz"):
         warnings.simplefilter("ignore", RuntimeWarning)
         raw = mne.io.read_raw_edf(night.psg_path, preload=False)
     if channel not in raw.ch_names:
-        channel = next(c for c in raw.ch_names if c.startswith("EEG"))
+        channel = next((c for c in raw.ch_names if c.upper().startswith("EEG")), raw.ch_names[0])
     raw.pick([channel])
     fs = float(raw.info["sfreq"])
     data = raw.get_data()[0] * 1e6          # volts -> microvolts

@@ -35,7 +35,21 @@ If there's no internet connection, the app falls back to **demo mode** with seve
 
 2. Unzip it into this project folder (so `sleep-edf-database-expanded-1.0.0/sleep-cassette` exists),
    **or** set `SLEEP_EDF_DIR=/path/to/sleep-cassette`, **or** paste the folder path into the sidebar.
-3. You can also upload your own PSG + Hypnogram `.edf` pair from the sidebar (**Add a night**).
+3. You can also upload your own nights on the **Your data** tab (see below).
+
+## Upload your own nights
+
+Open the **Your data** tab, name the night and upload a sleep stages file. Accepted layouts:
+
+- CSV with `start`/`end` times per stage (most tracker and Apple Health exports)
+- CSV with a `time` and `stage` on each row
+- A plain list with one stage per line, every 30 seconds
+- A hypnogram `.edf` in the Sleep-EDF format
+
+Stages can be named Wake/Awake, N1, N2, N3, REM, or Light/Core, Deep, REM. Adding the raw
+PSG `.edf` as well unlocks the **Brain waves** tab for that night. Uploaded nights are labelled
+**You**, appear first in the night picker and on the Trends charts, and can be compared with
+any dataset night or the average. They're saved in `data/custom_subjects/` (not tracked by git).
 
 ## Screens
 
@@ -46,6 +60,7 @@ If there's no internet connection, the app falls back to **demo mode** with seve
 | **Brain waves** | A 30-second example of the Fpz-Cz EEG for each stage, the power spectrum with frequency bands, relative band power, and a timeline you can click to see the raw EEG at any moment of the night |
 | **Trends** | Pick a metric to chart night by night (click a bar to open that night), filter by subject, stage hours per night and deep sleep vs. total sleep |
 | **Compare** | Any two nights (or one night vs. the average): score rings, a contributor radar, lined-up hypnograms, stage minutes and a table of differences |
+| **Your data** | Upload your own nights (tracker CSV or `.edf`), download a sample file, open or remove uploads |
 
 ## Files
 
